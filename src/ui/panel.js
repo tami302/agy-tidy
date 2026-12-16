@@ -426,9 +426,28 @@
       }
     });
 
+    let refreshing = false;
     $('refresh-btn').addEventListener('click', async () => {
-      await apiPost('/api/probe', {}).catch(() => null);
-      await refreshAll();
+      if (refreshing) return;
+      refreshing = true;
+      const btn = $('refresh-btn');
+      btn.setAttribute('data-spinning', '1');
+      btn.disabled = true;
+      const started = Date.now();
+      let ok = true;
+      try {
+        await apiPost('/api/probe', {}).catch(() => { ok = false; });
+        await refreshAll();
+      } catch {
+        ok = false;
+      } finally {
+        const wait = Math.max(0, 420 - (Date.now() - started));
+        if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+        btn.removeAttribute('data-spinning');
+        btn.disabled = false;
+        refreshing = false;
+        showToast(ok ? (msg.toastRefreshed || 'Refreshed') : (msg.toastFailed || 'Failed'), !ok);
+      }
     });
 
     $('capsule-toggle-btn').addEventListener('click', async () => {
