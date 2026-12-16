@@ -37,8 +37,26 @@ export function discoverActivePort({ overridePort = null, customPortFile = null,
   return null;
 }
 
+export function isLoopbackWsUrl(wsUrl) {
+  try {
+    const u = new URL(String(wsUrl || ''));
+    if (u.protocol !== 'ws:' && u.protocol !== 'wss:') return false;
+    const host = u.hostname.toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1';
+  } catch {
+    return false;
+  }
+}
+
+export function isConnectionRefusedError(err) {
+  const code = err?.cause?.code || err?.code || '';
+  if (code === 'ECONNREFUSED' || code === 'ECONNRESET' || code === 'EHOSTUNREACH') return true;
+  const msg = String(err?.cause?.message || err?.message || err || '');
+  return /ECONNREFUSED|connection refused/i.test(msg);
+}
+
 export function isEligibleTarget(target) {
-  if (!target || target.type !== 'page' || !target.webSocketDebuggerUrl) return false;
+  if (!target || target.type !== 'page' || !isLoopbackWsUrl(target.webSocketDebuggerUrl)) return false;
   const url = String(target.url || '').trim();
   const title = String(target.title || '').trim();
   if (!url) return false;
@@ -120,6 +138,9 @@ export class CdpSession {
   }
 
   static connect(wsUrl, timeoutMs = 3000) {
+    if (!isLoopbackWsUrl(wsUrl)) {
+      return Promise.reject(new Error('Refusing non-loopback CDP WebSocket URL'));
+    }
     if (typeof globalThis.WebSocket !== 'function') {
       return Promise.reject(new Error('Node.js >= 22 with native WebSocket is required'));
     }

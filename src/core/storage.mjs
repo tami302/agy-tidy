@@ -25,8 +25,35 @@ export function writeJsonAtomicSync(filePath, value) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tmp, filePath);
+  const payload = JSON.stringify(value, null, 2) + '\n';
+  try {
+    fs.writeFileSync(tmp, payload, { encoding: 'utf8', mode: 0o600 });
+    let lastErr = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        fs.renameSync(tmp, filePath);
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (err?.code !== 'EPERM' && err?.code !== 'EBUSY' && err?.code !== 'EACCES') {
+          break;
+        }
+      }
+    }
+    if (lastErr) {
+      // Fallback on Windows when AV/indexer transiently locks target during rename.
+      if (lastErr.code === 'EPERM' || lastErr.code === 'EBUSY' || lastErr.code === 'EACCES') {
+        fs.writeFileSync(filePath, payload, { encoding: 'utf8', mode: 0o600 });
+        try { fs.unlinkSync(tmp); } catch {}
+        return;
+      }
+      throw lastErr;
+    }
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch {}
+    throw err;
+  }
 }
 
 export function createPreferencesStore(filePath, { env = process.env } = {}) {

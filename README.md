@@ -27,7 +27,7 @@ English | [简体中文](./README.zh-CN.md)
   - Quick **4.8 s Undo toast** right after clicking, plus a persistent 20-item history list that survives restarts.
 - **Works Out of the Box + Graceful Topbar Upgrade**:
   - **Official Side Panel (`has_web_ui: true`)**: Works immediately after installing the plugin — no debug flags, no shortcut modifications, no process restarts.
-  - **Passive Topbar Capsule Auto-Probe**: If Antigravity is running with `--remote-debugging-port=0`, AGY Tidy automatically attaches a compact 5-button status pill next to the conversation titlebar actions. If not, the side panel calmly shows a status indicator and a 3-step copyable guide.
+  - **Passive Topbar Capsule Auto-Probe**: If Antigravity is running with `--remote-debugging-port=0`, AGY Tidy automatically attaches a compact 5-button status pill next to the conversation titlebar actions. If not, the side panel calmly shows a status indicator and a per-OS copyable guide.
 - **Bilingual UI (`en` / `zh-CN`) & Adaptive Light/Dark Theme**.
 
 ---

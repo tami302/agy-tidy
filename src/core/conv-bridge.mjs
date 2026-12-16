@@ -20,8 +20,6 @@ export function stripAllPrefixes(title) {
     if (s.startsWith('★')) s = s.slice(1).trimStart();
     else if (s.startsWith('//')) s = s.slice(2).trimStart();
     else if (s.startsWith('▸')) s = s.slice(1).trimStart();
-    else if (s.startsWith('[自动]')) s = s.slice(4).trimStart();
-    else if (/^\[auto\]/i.test(s)) s = s.slice(6).trimStart();
     else break;
   }
   return s;
@@ -138,12 +136,28 @@ export function createConvBridge(opts = {}) {
   let history = [];
   let seq = 1;
 
+  function isValidHistoryEntry(entry) {
+    return Boolean(
+      entry &&
+        typeof entry === 'object' &&
+        typeof entry.id === 'string' &&
+        entry.id &&
+        GUID_RE.test(String(entry.cid || '')) &&
+        entry.prev &&
+        typeof entry.prev === 'object' &&
+        entry.next &&
+        typeof entry.next === 'object'
+    );
+  }
+
   function loadHistory() {
     if (historyLoaded) return;
     historyLoaded = true;
     if (!historyPath) return;
     const parsed = readJsonSafeSync(historyPath, null);
-    if (Array.isArray(parsed)) history = parsed.slice(0, MAX_HISTORY);
+    if (Array.isArray(parsed)) {
+      history = parsed.filter(isValidHistoryEntry).slice(0, MAX_HISTORY);
+    }
   }
 
   function saveHistory() {
@@ -217,9 +231,10 @@ export function createConvBridge(opts = {}) {
     return res.json();
   }
 
-  async function listConversations({ includeArchived = true, maxPages = 5 } = {}) {
+  async function listConversations({ includeArchived = true, maxPages = 20 } = {}) {
     const all = [];
     let pageToken = '';
+    let truncated = false;
     for (let i = 0; i < maxPages; i++) {
       const body = { pageSize: 100, includeArchived: Boolean(includeArchived) };
       if (pageToken) body.pageToken = pageToken;
@@ -228,8 +243,9 @@ export function createConvBridge(opts = {}) {
       for (const c of batch) all.push(deriveStatus(c));
       pageToken = String(data?.nextPageToken || '');
       if (!pageToken) break;
+      if (i === maxPages - 1) truncated = true;
     }
-    return all;
+    return { items: all, truncated };
   }
 
   async function handleRpc(action, payload = {}) {
@@ -237,16 +253,20 @@ export function createConvBridge(opts = {}) {
     const locale = normalizeLocale(payload?.locale || getLocale());
     const msg = getMessages(locale);
 
+    if (/delete/i.test(String(action || ''))) {
+      return { ok: false, error: 'DeleteConversation is strictly forbidden' };
+    }
+
     if (action === 'get-history') {
       return { ok: true, history: localizeHistory(locale) };
     }
 
     if (action === 'list-conversations') {
       try {
-        const items = await listConversations({
+        const { items, truncated } = await listConversations({
           includeArchived: payload?.includeArchived !== false,
         });
-        return { ok: true, conversations: items };
+        return { ok: true, conversations: items, truncated };
       } catch (err) {
         const em = String(err?.message || err);
         log(`[conv-bridge] list-conversations failed: ${em}`);
@@ -346,6 +366,7 @@ export function createConvBridge(opts = {}) {
 
   return {
     handleRpc,
+    callApi,
     isConfigured: () => {
       const env = getEnv() || {};
       return Boolean(

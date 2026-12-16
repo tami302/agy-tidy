@@ -7,6 +7,7 @@ import {
   CdpSession,
   DEBUG_FLAGS_TEXT,
   discoverActivePort,
+  isConnectionRefusedError,
   listEligiblePages,
   serializeForEval,
 } from './cdp-client.mjs';
@@ -37,6 +38,9 @@ export function createTopbarInjector({
   overridePort = null,
   portFile = null,
   onMutated = null,
+  discoverPortFn = discoverActivePort,
+  listPagesFn = listEligiblePages,
+  connectSessionFn = CdpSession.connect,
 } = {}) {
   const assets = loadTopbarAssets(uiDir);
   const sessions = new Map();
@@ -178,12 +182,36 @@ export function createTopbarInjector({
     );
   }
 
+  async function detachAllSessions({ destroyPage = true } = {}) {
+    const entries = [...sessions.values()];
+    sessions.clear();
+    for (const entry of entries) {
+      entry.closed = true;
+      if (entry.reinjectTimer) {
+        clearTimeout(entry.reinjectTimer);
+        entry.reinjectTimer = null;
+      }
+      if (destroyPage && entry.session && !entry.session.closed) {
+        try {
+          await entry.session.fireAndForget('window.__agyTidyTopbar?.destroy?.()');
+        } catch {}
+      }
+      try {
+        entry.session?.close?.();
+      } catch {}
+    }
+  }
+
   async function attachPage(target) {
-    if (!running || sessions.has(target.id)) return;
+    if (!running || sessions.has(target.id) || getPrefs().topbarCapsule === false) return;
     let session;
     try {
-      session = await CdpSession.connect(target.webSocketDebuggerUrl, 3000);
+      session = await connectSessionFn(target.webSocketDebuggerUrl, 3000);
     } catch {
+      return;
+    }
+    if (!running || sessions.has(target.id) || getPrefs().topbarCapsule === false) {
+      try { session.close?.(); } catch {}
       return;
     }
     const entry = {
@@ -224,14 +252,12 @@ export function createTopbarInjector({
     if (!running) return;
     const payload = buildClientPayload();
     if (!payload.enabled) {
-      for (const entry of sessions.values()) {
-        if (!entry.session || entry.session.closed) continue;
-        await entry.session.fireAndForget('window.__agyTidyTopbar?.destroy?.()');
-      }
+      lastError = '';
+      await detachAllSessions({ destroyPage: true });
       return;
     }
     if (sessions.size === 0) {
-      void scan();
+      await scan();
       return;
     }
     const expr = `window.__agyTidyTopbar?.applyState?.(${serializeForEval(payload)})`;
@@ -262,7 +288,7 @@ export function createTopbarInjector({
     }
     scanBusy = true;
     try {
-      const port = discoverActivePort({ overridePort, customPortFile: portFile });
+      const port = discoverPortFn({ overridePort, customPortFile: portFile });
       lastPort = port;
       if (!port) {
         lastError = '';
@@ -270,9 +296,15 @@ export function createTopbarInjector({
       }
       let pages;
       try {
-        pages = await listEligiblePages(port);
+        pages = await listPagesFn(port);
         lastError = '';
       } catch (err) {
+        if (!overridePort && isConnectionRefusedError(err)) {
+          // Stale DevToolsActivePort file left over from a previous run.
+          lastPort = null;
+          lastError = '';
+          return;
+        }
         lastError = String(err?.message || err);
         return;
       }
@@ -317,14 +349,7 @@ export function createTopbarInjector({
       clearTimeout(pollTimer);
       pollTimer = null;
     }
-    for (const entry of sessions.values()) {
-      if (entry.reinjectTimer) clearTimeout(entry.reinjectTimer);
-      try {
-        await entry.session.fireAndForget('window.__agyTidyTopbar?.destroy?.()');
-      } catch {}
-      entry.session.close();
-    }
-    sessions.clear();
+    await detachAllSessions({ destroyPage: true });
   }
 
   return {

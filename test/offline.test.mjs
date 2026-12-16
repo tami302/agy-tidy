@@ -12,8 +12,15 @@ import {
   stripAllPrefixes,
 } from '../src/core/conv-bridge.mjs';
 import { getMessages, normalizeLocale } from '../src/core/i18n.mjs';
-import { createPreferencesStore } from '../src/core/storage.mjs';
-import { discoverActivePort, isEligibleTarget, serializeForEval } from '../src/cdp/cdp-client.mjs';
+import { createPreferencesStore, writeJsonAtomicSync } from '../src/core/storage.mjs';
+import {
+  CdpSession,
+  discoverActivePort,
+  isEligibleTarget,
+  isLoopbackWsUrl,
+  serializeForEval,
+} from '../src/cdp/cdp-client.mjs';
+import { createTopbarInjector } from '../src/cdp/topbar-injector.mjs';
 import { createAgyTidyRuntime } from '../sidecars/panel/main.mjs';
 
 function makeTmpDir() {
@@ -58,11 +65,13 @@ function createMockConversationServer(initial = {}) {
 const CID_1 = '11111111-1111-4111-8111-111111111111';
 const CID_2 = '22222222-2222-4222-8222-222222222222';
 
-test('prefix parsing recognizes ★, //, ▸, [自动], [Auto]', () => {
+test('prefix parsing recognizes ★, //, ▸ and preserves user tags like [Auto]', () => {
   assert.equal(isPermanentTitle('★ Core Spec'), true);
   assert.equal(isPermanentTitle('  //Manual Lock'), true);
   assert.equal(isPermanentTitle('▸ Active Work'), false);
-  assert.equal(stripAllPrefixes('★ ▸ [自动] [Auto] // Clean Title'), 'Clean Title');
+  assert.equal(stripAllPrefixes('★ ▸ // Clean Title'), 'Clean Title');
+  assert.equal(stripAllPrefixes('★ [Auto] CI Pipeline'), '[Auto] CI Pipeline');
+  assert.equal(stripAllPrefixes('▸ [自动] 日报同步'), '[自动] 日报同步');
 });
 
 test('deriveStatus & computeModePatch enforce permanent shield and toggle behavior', () => {
@@ -189,6 +198,12 @@ test('CDP target filtering, port file discovery, and eval serialization', () => 
     isEligibleTarget({ type: 'page', url: 'plugin://agy-tidy/', title: 'AGY Tidy', webSocketDebuggerUrl: 'ws://127.0.0.1:13178/2' }),
     false
   );
+  assert.equal(
+    isEligibleTarget({ type: 'page', url: 'https://127.0.0.1:9000/', title: 'Antigravity', webSocketDebuggerUrl: 'ws://evil.example:13178/1' }),
+    false
+  );
+  assert.equal(isLoopbackWsUrl('ws://127.0.0.1:13178/devtools/page/1'), true);
+  assert.equal(isLoopbackWsUrl('ws://evil.example/1'), false);
   assert.equal(serializeForEval('</script>').includes('</script>'), false);
   fs.rmSync(tmp, { recursive: true, force: true });
 });
@@ -262,4 +277,165 @@ test('i18n normalization & preferences persistence', () => {
   assert.equal(s2.get().locale, 'zh-CN');
   assert.equal(s2.get().topbarCapsule, false);
   fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('DeleteConversation is hard-blocked at both transport and RPC layers', async () => {
+  const mock = createMockConversationServer({});
+  const env = { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5387', ANTIGRAVITY_CSRF_TOKEN: 'tok' };
+  const bridge = createConvBridge({ getEnv: () => env, fetch: mock.mockFetch });
+
+  await assert.rejects(() => bridge.callApi('DeleteConversation', { conversationId: CID_1 }), /forbidden/i);
+  const rpcRes = await bridge.handleRpc('delete-conversation', { cid: CID_1 });
+  assert.equal(rpcRes.ok, false);
+  assert.match(rpcRes.error, /forbidden/i);
+  assert.equal(mock.calls.length, 0);
+});
+
+test('corrupted history entries are ignored safely and atomic writes leave no .tmp files', async () => {
+  const tmp = makeTmpDir();
+  const historyPath = path.join(tmp, 'history.json');
+  writeJsonAtomicSync(historyPath, [
+    { id: 'bad-1', cid: 'not-a-guid' },
+    { id: 'bad-2', cid: CID_1, prev: null, next: {} },
+    {
+      id: 'good-1',
+      at: Date.now(),
+      cid: CID_1,
+      action: 'normal',
+      labelKey: 'labelDone',
+      label: 'Done',
+      prev: { title: '▸ Good Task', pinned: true, archived: false },
+      next: { title: 'Good Task', pinned: false, archived: false },
+      undone: false,
+    },
+  ]);
+
+  const files = fs.readdirSync(tmp);
+  assert.equal(files.some((f) => f.endsWith('.tmp')), false);
+
+  const mock = createMockConversationServer({
+    [CID_1]: { id: CID_1, annotations: { title: 'Good Task', pinned: false, archived: false } },
+  });
+  const bridge = createConvBridge({
+    getEnv: () => ({ ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5387', ANTIGRAVITY_CSRF_TOKEN: 'tok' }),
+    fetch: mock.mockFetch,
+    historyPath,
+  });
+  const hist = await bridge.handleRpc('get-history');
+  assert.equal(hist.history.length, 1);
+  assert.equal(hist.history[0].id, 'good-1');
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('topbar-injector handles enable/disable lifecycle, stale port fallback, and stop race safely', async () => {
+  const uiDir = path.resolve('src/ui');
+  const mock = createMockConversationServer({});
+  const bridge = createConvBridge({
+    getEnv: () => ({ ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5387', ANTIGRAVITY_CSRF_TOKEN: 'tok' }),
+    fetch: mock.mockFetch,
+  });
+
+  // 1) Stale DevToolsActivePort (ECONNREFUSED) gracefully reports no-debug-port, not error
+  let enabled = true;
+  const staleInjector = createTopbarInjector({
+    uiDir,
+    convBridge: bridge,
+    getPrefs: () => ({ locale: 'en', topbarCapsule: enabled }),
+    discoverPortFn: () => 59999,
+    listPagesFn: async () => {
+      const err = new Error('fetch failed');
+      err.cause = { code: 'ECONNREFUSED' };
+      throw err;
+    },
+  });
+  await staleInjector.start();
+  assert.equal(staleInjector.getHealth().state, 'no-debug-port');
+  await staleInjector.stop();
+
+  // 2) Enable awaits scan (no false yellow), disable destroys & closes WebSocket
+  const fakeSessions = [];
+  function makeFakeSession() {
+    const sess = {
+      closed: false,
+      onClose: null,
+      destroyed: false,
+      send: async () => ({}),
+      on: () => {},
+      evaluate: async () => true,
+      fireAndForget: async (expr) => {
+        if (String(expr).includes('destroy')) sess.destroyed = true;
+      },
+      close() {
+        this.closed = true;
+      },
+    };
+    fakeSessions.push(sess);
+    return sess;
+  }
+
+  enabled = false;
+  const inj = createTopbarInjector({
+    uiDir,
+    convBridge: bridge,
+    getPrefs: () => ({ locale: 'en', topbarCapsule: enabled }),
+    discoverPortFn: () => 13178,
+    listPagesFn: async () => [
+      { id: 'page-1', type: 'page', url: 'https://127.0.0.1:9000/', title: 'Antigravity', webSocketDebuggerUrl: 'ws://127.0.0.1:13178/1' },
+    ],
+    connectSessionFn: async () => makeFakeSession(),
+  });
+  await inj.start();
+  assert.equal(inj.getHealth().state, 'disabled');
+  assert.equal(fakeSessions.length, 0);
+
+  enabled = true;
+  await inj.broadcastState();
+  assert.equal(inj.getHealth().state, 'connected');
+  assert.equal(inj.getHealth().attachedPages, 1);
+
+  enabled = false;
+  await inj.broadcastState();
+  assert.equal(inj.getHealth().state, 'disabled');
+  assert.equal(inj.getHealth().attachedPages, 0);
+  assert.equal(fakeSessions[0].destroyed, true);
+  assert.equal(fakeSessions[0].closed, true);
+  await inj.stop();
+
+  // 3) CdpSession.connect rejects non-loopback URLs
+  await assert.rejects(() => CdpSession.connect('ws://evil.example:9222/page/1'), /non-loopback/i);
+});
+
+test('standalone server handles malformed URLs gracefully without crashing', async () => {
+  const tmp = makeTmpDir();
+  const runtime = createAgyTidyRuntime({
+    dataDir: tmp,
+    getEnv: () => ({}),
+    portFile: path.join(tmp, 'missing'),
+  });
+  const server = runtime.createStandaloneServer();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  try {
+    const badJson = await fetch(`http://127.0.0.1:${port}/api/preferences`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{invalid-json',
+    });
+    assert.equal(badJson.status, 400);
+
+    const utf8Res = await fetch(`http://127.0.0.1:${port}/api/preferences`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ locale: 'zh-CN', note: '中文多字节测试🚀' }),
+    });
+    assert.equal(utf8Res.status, 200);
+    const data = await utf8Res.json();
+    assert.equal(data.ok, true);
+    assert.equal(data.preferences.locale, 'zh-CN');
+  } finally {
+    await runtime.topbar.stop();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

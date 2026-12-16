@@ -9,7 +9,10 @@
   let state = null;
   let msg = {};
   let conversations = [];
+  let conversationsTruncated = false;
   let historyItems = [];
+  let initialLoaded = false;
+  let refreshSeq = 0;
   let activeTab = 'chats';
   let filterMode = 'all';
   let searchQuery = '';
@@ -34,6 +37,7 @@
   let toastTimer = 0;
   let toastEntryId = '';
   let busy = false;
+  let prefBusy = false;
 
   async function apiGet(url) {
     const res = await transportFetch(url, { method: 'GET' });
@@ -102,6 +106,7 @@
     $('lang-btn').textContent = msg.langSwitch || 'EN';
     $('lang-btn').title = msg.langSwitchTitle || '';
     $('refresh-btn').title = msg.refresh || 'Refresh';
+    $('refresh-btn').setAttribute('aria-label', msg.refresh || 'Refresh');
     $('tab-chats').textContent = msg.tabConversations || 'Chats';
     $('tab-history-label').textContent = msg.tabHistory || 'Undo History';
     $('safe-badge').textContent = msg.safeBadge || '';
@@ -216,6 +221,14 @@
     const wrap = $('chats-list');
     wrap.textContent = '';
 
+    if (!initialLoaded) {
+      const box = document.createElement('div');
+      box.className = 'empty-state';
+      box.textContent = msg.convLoading || 'Loading conversations…';
+      wrap.appendChild(box);
+      return;
+    }
+
     if (state && !state.apiConfigured) {
       const box = document.createElement('div');
       box.className = 'empty-state';
@@ -264,6 +277,13 @@
       hd.append(left, right);
       wrap.appendChild(hd);
       for (const item of g.items) wrap.appendChild(makeConvRow(item));
+    }
+
+    if (conversationsTruncated) {
+      const note = document.createElement('div');
+      note.className = 'trunc-note';
+      note.textContent = msg.convTruncated || 'Showing the most recent 2,000 conversations; older items are omitted.';
+      wrap.appendChild(note);
     }
   }
 
@@ -393,36 +413,63 @@
   }
 
   async function refreshAll() {
+    const seq = ++refreshSeq;
+    let ok = true;
     try {
       const st = await apiGet('/api/state');
+      if (seq !== refreshSeq) return { ok: true, stale: true };
       if (st?.ok) state = st;
+      else ok = false;
       renderChrome();
 
       const [histRes, convRes] = await Promise.all([
         apiGet('/api/history').catch(() => null),
         state?.apiConfigured ? apiGet('/api/conversations').catch(() => null) : Promise.resolve(null),
       ]);
+      if (seq !== refreshSeq) return { ok: true, stale: true };
       if (histRes?.ok && Array.isArray(histRes.history)) historyItems = histRes.history;
-      if (convRes?.ok && Array.isArray(convRes.conversations)) conversations = convRes.conversations;
-    } catch {}
+      else ok = false;
+      if (state?.apiConfigured) {
+        if (convRes?.ok && Array.isArray(convRes.conversations)) {
+          conversations = convRes.conversations;
+          conversationsTruncated = Boolean(convRes.truncated);
+        } else {
+          ok = false;
+        }
+      } else {
+        conversationsTruncated = false;
+      }
+    } catch {
+      ok = false;
+    }
+    initialLoaded = true;
     renderChrome();
     renderTabs();
     renderConversations();
     renderHistory();
+    return { ok };
   }
 
   function bindEvents() {
     $('lang-btn').addEventListener('click', async () => {
-      const cur = state?.preferences?.locale || 'en';
-      const next = cur === 'zh-CN' ? 'en' : 'zh-CN';
-      const res = await apiPost('/api/preferences', { locale: next }).catch(() => null);
-      if (res?.ok && res.state) {
-        state = res.state;
-        const histRes = await apiGet('/api/history').catch(() => null);
-        if (histRes?.ok && Array.isArray(histRes.history)) historyItems = histRes.history;
-        renderChrome();
-        renderConversations();
-        renderHistory();
+      if (prefBusy) return;
+      prefBusy = true;
+      try {
+        const cur = state?.preferences?.locale || 'en';
+        const next = cur === 'zh-CN' ? 'en' : 'zh-CN';
+        const res = await apiPost('/api/preferences', { locale: next }).catch(() => null);
+        if (res?.ok && res.state) {
+          state = res.state;
+          const histRes = await apiGet('/api/history').catch(() => null);
+          if (histRes?.ok && Array.isArray(histRes.history)) historyItems = histRes.history;
+          renderChrome();
+          renderConversations();
+          renderHistory();
+        } else {
+          showToast(msg.toastFailed || 'Update failed', true);
+        }
+      } finally {
+        prefBusy = false;
       }
     });
 
@@ -436,8 +483,10 @@
       const started = Date.now();
       let ok = true;
       try {
-        await apiPost('/api/probe', {}).catch(() => { ok = false; });
-        await refreshAll();
+        const probeRes = await apiPost('/api/probe', {}).catch(() => null);
+        if (!probeRes?.ok) ok = false;
+        const refRes = await refreshAll();
+        if (!refRes?.ok) ok = false;
       } catch {
         ok = false;
       } finally {
@@ -451,11 +500,19 @@
     });
 
     $('capsule-toggle-btn').addEventListener('click', async () => {
-      const curOn = state?.preferences?.topbarCapsule !== false;
-      const res = await apiPost('/api/preferences', { topbarCapsule: !curOn }).catch(() => null);
-      if (res?.ok && res.state) {
-        state = res.state;
-        renderChrome();
+      if (prefBusy) return;
+      prefBusy = true;
+      try {
+        const curOn = state?.preferences?.topbarCapsule !== false;
+        const res = await apiPost('/api/preferences', { topbarCapsule: !curOn }).catch(() => null);
+        if (res?.ok && res.state) {
+          state = res.state;
+          renderChrome();
+        } else {
+          showToast(msg.toastFailed || 'Update failed', true);
+        }
+      } finally {
+        prefBusy = false;
       }
     });
 
@@ -471,6 +528,8 @@
       } catch {
         const ta = document.createElement('textarea');
         ta.value = txt;
+        ta.setAttribute('readonly', '');
+        ta.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0;pointer-events:none';
         document.body.appendChild(ta);
         ta.select();
         document.execCommand('copy');
@@ -482,12 +541,12 @@
       }, 1500);
     });
 
-    $('tab-chats').addEventListener('click', () => { activeTab = 'chats'; renderTabs(); });
-    $('tab-history').addEventListener('click', () => { activeTab = 'history'; renderTabs(); });
-    $('flt-all').addEventListener('click', () => { filterMode = 'all'; renderTabs(); renderConversations(); });
-    $('flt-permanent').addEventListener('click', () => { filterMode = 'permanent'; renderTabs(); renderConversations(); });
-    $('flt-active').addEventListener('click', () => { filterMode = 'active'; renderTabs(); renderConversations(); });
-    $('flt-archived').addEventListener('click', () => { filterMode = 'archived'; renderTabs(); renderConversations(); });
+    $('tab-chats').addEventListener('click', () => { clearArm(); activeTab = 'chats'; renderTabs(); renderConversations(); });
+    $('tab-history').addEventListener('click', () => { clearArm(); activeTab = 'history'; renderTabs(); });
+    $('flt-all').addEventListener('click', () => { clearArm(); filterMode = 'all'; renderTabs(); renderConversations(); });
+    $('flt-permanent').addEventListener('click', () => { clearArm(); filterMode = 'permanent'; renderTabs(); renderConversations(); });
+    $('flt-active').addEventListener('click', () => { clearArm(); filterMode = 'active'; renderTabs(); renderConversations(); });
+    $('flt-archived').addEventListener('click', () => { clearArm(); filterMode = 'archived'; renderTabs(); renderConversations(); });
     $('search-input').addEventListener('input', (e) => {
       searchQuery = e.target.value || '';
       renderConversations();
@@ -499,9 +558,12 @@
 
   syncHostTheme();
   try {
-    new MutationObserver(syncHostTheme).observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style'] });
+    const themeMo = new MutationObserver(syncHostTheme);
+    themeMo.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style'] });
+    if (document.body) themeMo.observe(document.body, { attributes: true, attributeFilter: ['class'] });
   } catch {}
   bindEvents();
+  renderConversations();
   void refreshAll();
   setInterval(() => {
     if (!document.hidden && !busy) void refreshAll();

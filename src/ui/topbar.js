@@ -69,8 +69,11 @@
   let themeObs = null;
   let layoutRo = null;
   let observedEls = new Set();
+  let lastConvView = null;
+  let lastMoreBtn = null;
   let trackRaf = 0;
   let trackUntil = 0;
+  let stableFrames = 0;
   let lastPosKey = '';
   let hasValidPos = false;
   let colorMql = null;
@@ -260,49 +263,58 @@
   }
 
   function positionBar() {
-    if (!root) return;
+    if (!root) return false;
     const cid = getActiveConvId();
     if (!cid) {
+      const wasShown = root.style.display !== 'none';
       root.style.display = 'none';
       hasValidPos = false;
       lastPosKey = '';
       setPopOpen(false);
-      return;
+      return wasShown;
     }
     const moreBtn = D.querySelector('[data-testid="titlebar-more-actions"]');
     const winW = W.innerWidth || 1280;
     if (!moreBtn) {
       if (!hasValidPos) root.style.display = 'none';
-      return;
+      return false;
     }
     const r = moreBtn.getBoundingClientRect();
     if (r.width <= 0 || r.height <= 0 || r.top < 0 || r.top >= 80 || r.left <= 0 || r.left > winW) {
       if (!hasValidPos) root.style.display = 'none';
-      return;
+      return false;
     }
     const top = Math.max(5, Math.round(r.top + (r.height - 26) / 2));
     const right = Math.max(12, Math.round(winW - r.left + 8));
     const key = `${top}|${right}`;
+    let moved = false;
     if (key !== lastPosKey) {
       lastPosKey = key;
       root.style.top = `${top}px`;
       root.style.right = `${right}px`;
+      moved = true;
     }
     hasValidPos = true;
-    if (root.style.display !== 'inline-flex') root.style.display = 'inline-flex';
+    if (root.style.display !== 'inline-flex') {
+      root.style.display = 'inline-flex';
+      moved = true;
+    }
+    return moved;
   }
 
-  function trackPositionFor(ms = 450) {
+  function trackPositionFor(ms = 360) {
     if (!alive) return;
     positionBar();
+    stableFrames = 0;
     const deadline = performance.now() + ms;
     if (deadline > trackUntil) trackUntil = deadline;
     if (trackRaf) return;
     const step = (now) => {
       trackRaf = 0;
       if (!alive) return;
-      positionBar();
-      if (now < trackUntil) {
+      const moved = positionBar();
+      stableFrames = moved ? 0 : stableFrames + 1;
+      if (now < trackUntil && stableFrames < 3) {
         trackRaf = W.requestAnimationFrame(step);
       }
     };
@@ -313,11 +325,13 @@
     if (!layoutRo || !alive) return;
     const targets = new Set();
     const cv = D.querySelector('[data-testid="conversation-view"]');
+    lastConvView = cv || null;
     if (cv) {
       targets.add(cv);
       if (cv.parentElement) targets.add(cv.parentElement);
     }
     const moreBtn = D.querySelector('[data-testid="titlebar-more-actions"]');
+    lastMoreBtn = moreBtn || null;
     if (moreBtn) {
       targets.add(moreBtn);
       if (moreBtn.parentElement) targets.add(moreBtn.parentElement);
@@ -378,7 +392,7 @@
       curStatus = null;
       clearArchArm();
       syncLayoutObservers();
-    trackPositionFor(320);
+      trackPositionFor(240);
       return;
     }
     const changed = cid !== curCid;
@@ -542,12 +556,12 @@
 
   const onResize = () => { if (alive) trackPositionFor(320); };
   const onFocus = () => { if (alive) { syncLayoutObservers(); trackPositionFor(240); scheduleSync(true); } };
-  const onTransition = () => { if (alive) trackPositionFor(420); };
   const onClick = (e) => {
+    if (root && root.contains(e.target)) return;
     if (e.target?.closest?.('[data-testid="conversation-row-sidebar"],[data-testid="new-conversation-button"],.agy-sidebar-row,aside')) {
       setTimeout(() => { if (alive) { syncLayoutObservers(); trackPositionFor(360); scheduleSync(true); } }, 80);
-    } else if (e.target?.closest?.('header, [data-testid="title-menu-bar"], [data-testid="titlebar-more-actions"], button')) {
-      trackPositionFor(480);
+    } else if (e.target?.closest?.('header, [data-testid="title-menu-bar"], [data-testid="titlebar-more-actions"], [aria-label*="sidebar" i], [title*="sidebar" i]')) {
+      trackPositionFor(360);
     }
   };
   const onScheme = () => { if (alive) syncTheme(); };
@@ -556,12 +570,9 @@
     W.addEventListener('resize', onResize);
     W.addEventListener('focus', onFocus);
     D.addEventListener('click', onClick, true);
-    D.addEventListener('transitionrun', onTransition, true);
-    D.addEventListener('transitionstart', onTransition, true);
-    D.addEventListener('transitionend', onTransition, true);
     if (typeof ResizeObserver === 'function') {
       layoutRo = new ResizeObserver(() => {
-        if (alive) trackPositionFor(420);
+        if (alive) trackPositionFor(360);
       });
       syncLayoutObservers();
     }
@@ -576,9 +587,14 @@
     if (watchRoot) {
       obs = new MutationObserver(() => {
         if (!alive) return;
+        const cidChanged = getActiveConvId() !== curCid;
+        const curMore = D.querySelector('[data-testid="titlebar-more-actions"]');
+        const curCv = D.querySelector('[data-testid="conversation-view"]');
+        const anchorChanged = curMore !== lastMoreBtn || curCv !== lastConvView;
+        if (!cidChanged && !anchorChanged) return;
         syncLayoutObservers();
-        if (getActiveConvId() !== curCid) scheduleSync(true);
-        trackPositionFor(420);
+        if (cidChanged) scheduleSync(true);
+        trackPositionFor(300);
       });
       obs.observe(watchRoot, { childList: true, subtree: true });
     }
@@ -619,17 +635,22 @@
     if (toastTimer) { clearTimeout(toastTimer); toastTimer = 0; }
     if (trackRaf) { W.cancelAnimationFrame(trackRaf); trackRaf = 0; }
     trackUntil = 0;
+    stableFrames = 0;
+    for (const p of pending.values()) {
+      clearTimeout(p.timer);
+      try { p.resolve({ ok: false, destroyed: true }); } catch {}
+    }
+    pending.clear();
+    try { delete W.__agyTidyConvResolve; } catch {}
     W.removeEventListener('resize', onResize);
     W.removeEventListener('focus', onFocus);
     D.removeEventListener('click', onClick, true);
-    D.removeEventListener('transitionrun', onTransition, true);
-    D.removeEventListener('transitionstart', onTransition, true);
-    D.removeEventListener('transitionend', onTransition, true);
     try { colorMql?.removeEventListener?.('change', onScheme); } catch {}
     try { obs?.disconnect(); } catch {}
     try { themeObs?.disconnect(); } catch {}
     try { layoutRo?.disconnect(); } catch {}
     observedEls.clear();
+    lastConvView = lastMoreBtn = null;
     obs = themeObs = layoutRo = colorMql = null;
     hasValidPos = false;
     lastPosKey = '';

@@ -94,114 +94,140 @@ export function createAgyTidyRuntime(opts = {}) {
   }
 
   async function handleApi(method, pathname, body = {}, query = {}) {
-    if (method === 'GET' && pathname === '/api/state') {
-      return { status: 200, data: getStatePayload() };
+    try {
+      if (method === 'GET' && pathname === '/api/state') {
+        return { status: 200, data: getStatePayload() };
+      }
+      if (method === 'GET' && pathname === '/api/conversations') {
+        const includeArchived = query?.includeArchived !== '0' && query?.includeArchived !== 'false';
+        const res = await convBridge.handleRpc('list-conversations', {
+          includeArchived,
+          locale: prefs.get().locale,
+        });
+        return { status: 200, data: res };
+      }
+      if (method === 'GET' && pathname === '/api/history') {
+        const res = await convBridge.handleRpc('get-history', { locale: prefs.get().locale });
+        return { status: 200, data: res };
+      }
+      if (method === 'POST' && pathname === '/api/set-mode') {
+        const res = await convBridge.handleRpc('set-mode', {
+          cid: body?.cid,
+          mode: body?.mode,
+          locale: prefs.get().locale,
+        });
+        if (res?.ok) void topbar.notifyExternalChange();
+        return { status: 200, data: res };
+      }
+      if (method === 'POST' && pathname === '/api/undo') {
+        const res = await convBridge.handleRpc('undo', {
+          entryId: body?.entryId || '',
+          locale: prefs.get().locale,
+        });
+        if (res?.ok) void topbar.notifyExternalChange();
+        return { status: 200, data: res };
+      }
+      if (method === 'POST' && pathname === '/api/preferences') {
+        const next = prefs.update(body || {});
+        await topbar.broadcastState();
+        return { status: 200, data: { ok: true, preferences: next, state: getStatePayload() } };
+      }
+      if (method === 'POST' && pathname === '/api/probe') {
+        await topbar.scan();
+        return { status: 200, data: { ok: true, capsule: topbar.getHealth() } };
+      }
+      return { status: 404, data: { ok: false, error: 'not_found' } };
+    } catch (err) {
+      log(`[panel] handleApi error on ${method} ${pathname}: ${err?.message || err}`);
+      return { status: 500, data: { ok: false, error: 'internal_error' } };
     }
-    if (method === 'GET' && pathname === '/api/conversations') {
-      const includeArchived = query?.includeArchived !== '0' && query?.includeArchived !== 'false';
-      const res = await convBridge.handleRpc('list-conversations', {
-        includeArchived,
-        locale: prefs.get().locale,
-      });
-      return { status: 200, data: res };
-    }
-    if (method === 'GET' && pathname === '/api/history') {
-      const res = await convBridge.handleRpc('get-history', { locale: prefs.get().locale });
-      return { status: 200, data: res };
-    }
-    if (method === 'POST' && pathname === '/api/set-mode') {
-      const res = await convBridge.handleRpc('set-mode', {
-        cid: body?.cid,
-        mode: body?.mode,
-        locale: prefs.get().locale,
-      });
-      if (res?.ok) void topbar.notifyExternalChange();
-      return { status: 200, data: res };
-    }
-    if (method === 'POST' && pathname === '/api/undo') {
-      const res = await convBridge.handleRpc('undo', {
-        entryId: body?.entryId || '',
-        locale: prefs.get().locale,
-      });
-      if (res?.ok) void topbar.notifyExternalChange();
-      return { status: 200, data: res };
-    }
-    if (method === 'POST' && pathname === '/api/preferences') {
-      const next = prefs.update(body || {});
-      await topbar.broadcastState();
-      return { status: 200, data: { ok: true, preferences: next, state: getStatePayload() } };
-    }
-    if (method === 'POST' && pathname === '/api/probe') {
-      await topbar.scan();
-      return { status: 200, data: { ok: true, capsule: topbar.getHealth() } };
-    }
-    return { status: 404, data: { ok: false, error: 'not_found' } };
   }
 
   function createStandaloneServer() {
     return http.createServer(async (req, res) => {
-      const host = req.headers.host || '';
-      if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host)) {
-        res.writeHead(403);
-        res.end();
-        return;
-      }
-      const origin = req.headers.origin;
-      if (origin && origin !== `http://${host}`) {
-        res.writeHead(403);
-        res.end();
-        return;
-      }
-      const url = new URL(req.url || '/', `http://${host}`);
-      res.setHeader('Cache-Control', 'no-store');
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-
-      if (req.method === 'GET' && url.pathname === '/') {
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(panelAssets.html);
-        return;
-      }
-      if (req.method === 'GET' && url.pathname === '/panel.css') {
-        res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8' });
-        res.end(panelAssets.css);
-        return;
-      }
-      if (req.method === 'GET' && url.pathname === '/panel.js') {
-        res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
-        res.end(panelAssets.js);
-        return;
-      }
-      if (req.method === 'GET' && url.pathname === '/preload.js') {
-        res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
-        res.end('// Standalone local preview mode: falling back to window.fetch\n');
-        return;
-      }
-
-      if (url.pathname.startsWith('/api/')) {
-        let body = {};
-        if (req.method === 'POST') {
-          let raw = '';
-          try {
-            for await (const chunk of req) {
-              raw += chunk;
-              if (raw.length > 32768) throw new Error('payload_too_large');
-            }
-            body = raw ? JSON.parse(raw) : {};
-          } catch {
-            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({ ok: false, error: 'invalid_json' }));
-            return;
-          }
+      try {
+        const host = req.headers.host || '';
+        if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host)) {
+          res.writeHead(403);
+          res.end();
+          return;
         }
-        const query = Object.fromEntries(url.searchParams.entries());
-        const result = await handleApi(req.method || 'GET', url.pathname, body, query);
-        res.writeHead(result.status, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify(result.data));
-        return;
-      }
+        const origin = req.headers.origin;
+        if (origin && origin !== `http://${host}`) {
+          res.writeHead(403);
+          res.end();
+          return;
+        }
+        let url;
+        try {
+          url = new URL(req.url || '/', `http://${host}`);
+        } catch {
+          res.writeHead(400);
+          res.end();
+          return;
+        }
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
 
-      res.writeHead(404);
-      res.end();
+        if (req.method === 'GET' && url.pathname === '/') {
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(panelAssets.html);
+          return;
+        }
+        if (req.method === 'GET' && url.pathname === '/panel.css') {
+          res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8' });
+          res.end(panelAssets.css);
+          return;
+        }
+        if (req.method === 'GET' && url.pathname === '/panel.js') {
+          res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+          res.end(panelAssets.js);
+          return;
+        }
+        if (req.method === 'GET' && url.pathname === '/preload.js') {
+          res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+          res.end('// Standalone local preview mode: falling back to window.fetch\n');
+          return;
+        }
+
+        if (url.pathname.startsWith('/api/')) {
+          let body = {};
+          if (req.method === 'POST') {
+            const chunks = [];
+            let totalBytes = 0;
+            try {
+              for await (const chunk of req) {
+                const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                totalBytes += buf.length;
+                if (totalBytes > 32768) throw new Error('payload_too_large');
+                chunks.push(buf);
+              }
+              const raw = Buffer.concat(chunks).toString('utf8');
+              body = raw ? JSON.parse(raw) : {};
+            } catch {
+              res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ ok: false, error: 'invalid_json' }));
+              return;
+            }
+          }
+          const query = Object.fromEntries(url.searchParams.entries());
+          const result = await handleApi(req.method || 'GET', url.pathname, body, query);
+          res.writeHead(result.status, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(result.data));
+          return;
+        }
+
+        res.writeHead(404);
+        res.end();
+      } catch (err) {
+        log(`[panel] standalone server error: ${err?.message || err}`);
+        if (!res.headersSent) {
+          res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+        }
+        if (!res.writableEnded) {
+          res.end(JSON.stringify({ ok: false, error: 'internal_error' }));
+        }
+      }
     });
   }
 
@@ -218,12 +244,28 @@ export function createAgyTidyRuntime(opts = {}) {
   };
 }
 
-function isDirectRun() {
-  if (!process.argv[1]) return false;
-  return path.resolve(process.argv[1]).toLowerCase() === path.resolve(__filename).toLowerCase();
+export function resolveRealPath(targetPath) {
+  const abs = path.resolve(targetPath);
+  try {
+    return fs.realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
+
+export function isDirectRun(argv1 = process.argv[1], currentFile = __filename) {
+  if (!argv1) return false;
+  const a = resolveRealPath(argv1);
+  const b = resolveRealPath(currentFile);
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
 if (isDirectRun()) {
+  const nodeMajor = Number(String(process.versions.node || '0').split('.')[0]);
+  if (!Number.isFinite(nodeMajor) || nodeMajor < 22) {
+    process.stderr.write(`AGY Tidy requires Node.js >= 22.0.0 (detected ${process.versions.node || 'unknown'}).\n`);
+    process.exit(1);
+  }
   const runtime = createAgyTidyRuntime();
   const { panelAssets, topbar, handleApi, log } = runtime;
 
