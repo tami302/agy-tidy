@@ -90,6 +90,12 @@
     if (!state) return;
     msg = state.messages || {};
     document.documentElement.lang = state.preferences?.locale || 'en';
+    if (state.hostFonts?.sans) {
+      document.documentElement.style.setProperty('--at-font-sans', state.hostFonts.sans);
+    }
+    if (state.hostFonts?.mono) {
+      document.documentElement.style.setProperty('--at-font-mono', state.hostFonts.mono);
+    }
     $('app-name').textContent = msg.appName || 'AGY Tidy';
     $('app-ver').textContent = `v${state.version || '0.1.0'}`;
     $('app-sub').textContent = msg.subtitle || '';

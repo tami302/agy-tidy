@@ -12,6 +12,14 @@ import {
 } from './cdp-client.mjs';
 
 const BIND_CONV = '__agyTidyConvCall';
+const UNSAFE_FONT_RE = /[;{}<>\\/\n\r\0]|url\s*\(|var\s*\(|expression\s*\(|javascript:|@import/i;
+
+function sanitizeFontStack(val) {
+  if (typeof val !== 'string') return '';
+  const cleaned = val.replace(/[\r\n\t]+/g, ' ').trim();
+  if (!cleaned || cleaned.length > 260 || UNSAFE_FONT_RE.test(cleaned)) return '';
+  return cleaned;
+}
 
 export function loadTopbarAssets(uiDir) {
   const js = fs.readFileSync(path.join(uiDir, 'topbar.js'), 'utf8');
@@ -37,6 +45,7 @@ export function createTopbarInjector({
   let pollTimer = null;
   let lastPort = null;
   let lastError = '';
+  let hostFonts = { sans: '', mono: '' };
 
   function buildClientPayload() {
     const prefs = getPrefs();
@@ -73,11 +82,38 @@ export function createTopbarInjector({
     await entry.session.send('Runtime.addBinding', { name: BIND_CONV }).catch(() => {});
   }
 
+  async function sampleHostFonts(entry) {
+    if (!entry?.session || entry.session.closed) return;
+    try {
+      const res = await entry.session.evaluate(
+        `(() => {
+          const bodyCs = getComputedStyle(document.body || document.documentElement);
+          const rootCs = getComputedStyle(document.documentElement);
+          const sans = bodyCs?.fontFamily || rootCs?.fontFamily || '';
+          const monoVar = rootCs?.getPropertyValue('--font-mono')?.trim()
+            || rootCs?.getPropertyValue('--ag-cs-mono-stack')?.trim()
+            || '';
+          const codeEl = document.querySelector('code, pre');
+          const mono = monoVar || (codeEl ? getComputedStyle(codeEl).fontFamily : '');
+          return { sans, mono };
+        })()`,
+        { timeoutMs: 2000 }
+      );
+      if (res && typeof res === 'object') {
+        const sans = sanitizeFontStack(res.sans);
+        const mono = sanitizeFontStack(res.mono);
+        if (sans) hostFonts.sans = sans;
+        if (mono) hostFonts.mono = mono;
+      }
+    } catch {}
+  }
+
   async function injectPage(entry) {
     if (!running || !entry.session || entry.session.closed || entry.injectBusy) return;
     entry.injectBusy = true;
     try {
       await ensureBinding(entry);
+      await sampleHostFonts(entry);
       const payload = buildClientPayload();
       if (!payload.enabled) {
         await entry.session.fireAndForget('window.__agyTidyTopbar?.destroy?.()');
@@ -298,5 +334,6 @@ export function createTopbarInjector({
     broadcastState,
     notifyExternalChange,
     getHealth,
+    getHostFonts: () => ({ ...hostFonts }),
   };
 }

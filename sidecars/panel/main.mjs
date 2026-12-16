@@ -89,6 +89,7 @@ export function createAgyTidyRuntime(opts = {}) {
       messages: getMessages(p.locale),
       allMessages: MESSAGES,
       capsule: topbar.getHealth(),
+      hostFonts: topbar.getHostFonts(),
     };
   }
 
