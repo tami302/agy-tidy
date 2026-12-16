@@ -67,6 +67,12 @@
   let lastTitle = '';
   let obs = null;
   let themeObs = null;
+  let layoutRo = null;
+  let observedEls = new Set();
+  let trackRaf = 0;
+  let trackUntil = 0;
+  let lastPosKey = '';
+  let hasValidPos = false;
   let colorMql = null;
 
   const ARCHIVE_SVG = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="5" rx="1"/><path d="M4 9v9a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9"/><path d="M10 13h4"/></svg>';
@@ -258,23 +264,79 @@
     const cid = getActiveConvId();
     if (!cid) {
       root.style.display = 'none';
+      hasValidPos = false;
+      lastPosKey = '';
       setPopOpen(false);
       return;
     }
     const moreBtn = D.querySelector('[data-testid="titlebar-more-actions"]');
     const winW = W.innerWidth || 1280;
-    let top = 12;
-    let right = 204;
+    if (!moreBtn) {
+      if (!hasValidPos) root.style.display = 'none';
+      return;
+    }
+    const r = moreBtn.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0 || r.top < 0 || r.top >= 80 || r.left <= 0 || r.left > winW) {
+      if (!hasValidPos) root.style.display = 'none';
+      return;
+    }
+    const top = Math.max(5, Math.round(r.top + (r.height - 26) / 2));
+    const right = Math.max(12, Math.round(winW - r.left + 8));
+    const key = `${top}|${right}`;
+    if (key !== lastPosKey) {
+      lastPosKey = key;
+      root.style.top = `${top}px`;
+      root.style.right = `${right}px`;
+    }
+    hasValidPos = true;
+    if (root.style.display !== 'inline-flex') root.style.display = 'inline-flex';
+  }
+
+  function trackPositionFor(ms = 450) {
+    if (!alive) return;
+    positionBar();
+    const deadline = performance.now() + ms;
+    if (deadline > trackUntil) trackUntil = deadline;
+    if (trackRaf) return;
+    const step = (now) => {
+      trackRaf = 0;
+      if (!alive) return;
+      positionBar();
+      if (now < trackUntil) {
+        trackRaf = W.requestAnimationFrame(step);
+      }
+    };
+    trackRaf = W.requestAnimationFrame(step);
+  }
+
+  function syncLayoutObservers() {
+    if (!layoutRo || !alive) return;
+    const targets = new Set();
+    const cv = D.querySelector('[data-testid="conversation-view"]');
+    if (cv) {
+      targets.add(cv);
+      if (cv.parentElement) targets.add(cv.parentElement);
+    }
+    const moreBtn = D.querySelector('[data-testid="titlebar-more-actions"]');
     if (moreBtn) {
-      const r = moreBtn.getBoundingClientRect();
-      if (r.width > 0 && r.height > 0 && r.top >= 0 && r.top < 80) {
-        top = Math.max(5, Math.round(r.top + (r.height - 26) / 2));
-        right = Math.max(12, Math.round(winW - r.left + 8));
+      targets.add(moreBtn);
+      if (moreBtn.parentElement) targets.add(moreBtn.parentElement);
+      if (moreBtn.parentElement?.parentElement) targets.add(moreBtn.parentElement.parentElement);
+    }
+    for (const el of observedEls) {
+      if (!targets.has(el) || !el.isConnected) {
+        try { layoutRo.unobserve(el); } catch {}
+        observedEls.delete(el);
       }
     }
-    root.style.top = `${top}px`;
-    root.style.right = `${right}px`;
-    root.style.display = 'inline-flex';
+    for (const el of targets) {
+      if (!observedEls.has(el)) {
+        try {
+          layoutRo.observe(el);
+          observedEls.add(el);
+        } catch {}
+      }
+    }
   }
 
   function renderState() {
@@ -315,7 +377,8 @@
       curCid = '';
       curStatus = null;
       clearArchArm();
-      positionBar();
+      syncLayoutObservers();
+    trackPositionFor(320);
       return;
     }
     const changed = cid !== curCid;
@@ -325,7 +388,8 @@
       clearArchArm();
       renderState();
     }
-    positionBar();
+    syncLayoutObservers();
+    trackPositionFor(320);
     const now = Date.now();
     const titleNow = D.title || '';
     if (!force && !changed && cid === lastFetchCid && titleNow === lastTitle && now - lastFetchAt < 4000) {
@@ -471,15 +535,19 @@
     clearArchArm();
     syncTheme();
     renderState();
-    positionBar();
+    syncLayoutObservers();
+    trackPositionFor(320);
     scheduleSync(true);
   }
 
-  const onResize = () => { if (alive) positionBar(); };
-  const onFocus = () => { if (alive) scheduleSync(true); };
+  const onResize = () => { if (alive) trackPositionFor(320); };
+  const onFocus = () => { if (alive) { syncLayoutObservers(); trackPositionFor(240); scheduleSync(true); } };
+  const onTransition = () => { if (alive) trackPositionFor(420); };
   const onClick = (e) => {
     if (e.target?.closest?.('[data-testid="conversation-row-sidebar"],[data-testid="new-conversation-button"],.agy-sidebar-row,aside')) {
-      setTimeout(() => { if (alive) scheduleSync(true); }, 140);
+      setTimeout(() => { if (alive) { syncLayoutObservers(); trackPositionFor(360); scheduleSync(true); } }, 80);
+    } else if (e.target?.closest?.('header, [data-testid="title-menu-bar"], [data-testid="titlebar-more-actions"], button')) {
+      trackPositionFor(480);
     }
   };
   const onScheme = () => { if (alive) syncTheme(); };
@@ -488,6 +556,15 @@
     W.addEventListener('resize', onResize);
     W.addEventListener('focus', onFocus);
     D.addEventListener('click', onClick, true);
+    D.addEventListener('transitionrun', onTransition, true);
+    D.addEventListener('transitionstart', onTransition, true);
+    D.addEventListener('transitionend', onTransition, true);
+    if (typeof ResizeObserver === 'function') {
+      layoutRo = new ResizeObserver(() => {
+        if (alive) trackPositionFor(420);
+      });
+      syncLayoutObservers();
+    }
     try {
       colorMql = W.matchMedia?.('(prefers-color-scheme: dark)');
       colorMql?.addEventListener?.('change', onScheme);
@@ -499,8 +576,9 @@
     if (watchRoot) {
       obs = new MutationObserver(() => {
         if (!alive) return;
+        syncLayoutObservers();
         if (getActiveConvId() !== curCid) scheduleSync(true);
-        else positionBar();
+        trackPositionFor(420);
       });
       obs.observe(watchRoot, { childList: true, subtree: true });
     }
@@ -518,7 +596,8 @@
     mount();
     syncTheme();
     renderState();
-    positionBar();
+    syncLayoutObservers();
+    trackPositionFor(320);
   }
 
   function init(payload) {
@@ -538,13 +617,22 @@
     if (syncTimer) { clearTimeout(syncTimer); syncTimer = 0; }
     if (archTimer) { clearTimeout(archTimer); archTimer = 0; }
     if (toastTimer) { clearTimeout(toastTimer); toastTimer = 0; }
+    if (trackRaf) { W.cancelAnimationFrame(trackRaf); trackRaf = 0; }
+    trackUntil = 0;
     W.removeEventListener('resize', onResize);
     W.removeEventListener('focus', onFocus);
     D.removeEventListener('click', onClick, true);
+    D.removeEventListener('transitionrun', onTransition, true);
+    D.removeEventListener('transitionstart', onTransition, true);
+    D.removeEventListener('transitionend', onTransition, true);
     try { colorMql?.removeEventListener?.('change', onScheme); } catch {}
     try { obs?.disconnect(); } catch {}
     try { themeObs?.disconnect(); } catch {}
-    obs = themeObs = colorMql = null;
+    try { layoutRo?.disconnect(); } catch {}
+    observedEls.clear();
+    obs = themeObs = layoutRo = colorMql = null;
+    hasValidPos = false;
+    lastPosKey = '';
     try { root?.remove(); } catch {}
     try { D.getElementById(STYLE_ID)?.remove(); } catch {}
     root = starBtn = activeBtn = doneBtn = archBtn = histBtn = pop = popHead = popList = toast = toastMsg = toastUndo = null;
