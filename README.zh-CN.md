@@ -45,12 +45,12 @@
 
 **Windows (PowerShell)：**
 ```powershell
-git clone https://github.com/Tami032/agy-tidy.git "$env:USERPROFILE\.gemini\config\plugins\agy-tidy"
+git clone https://github.com/tami302/agy-tidy.git "$env:USERPROFILE\.gemini\config\plugins\agy-tidy"
 ```
 
 **macOS / Linux：**
 ```bash
-git clone https://github.com/Tami032/agy-tidy.git ~/.gemini/config/plugins/agy-tidy
+git clone https://github.com/tami302/agy-tidy.git ~/.gemini/config/plugins/agy-tidy
 ```
 
 随后重启 Antigravity（或刷新 **Customizations → Plugins**），启用 **AGY Tidy**，即可打开侧栏面板。

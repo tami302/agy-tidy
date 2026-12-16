@@ -4,10 +4,10 @@
   "description": "Zero-dependency conversation status capsule, pin/archive organizer, and 20-step undo history for Google Antigravity.",
   "version": "0.1.0",
   "author": {
-    "name": "Tami032",
-    "url": "https://github.com/Tami032"
+    "name": "tami302",
+    "url": "https://github.com/tami302"
   },
-  "homepage": "https://github.com/Tami032/agy-tidy",
-  "repository": "https://github.com/Tami032/agy-tidy",
+  "homepage": "https://github.com/tami302/agy-tidy",
+  "repository": "https://github.com/tami302/agy-tidy",
   "logo": "assets/logo.svg"
 }

@@ -45,12 +45,12 @@ Clone or copy this repository into your Antigravity plugins directory:
 
 **macOS / Linux:**
 ```bash
-git clone https://github.com/Tami032/agy-tidy.git ~/.gemini/config/plugins/agy-tidy
+git clone https://github.com/tami302/agy-tidy.git ~/.gemini/config/plugins/agy-tidy
 ```
 
 **Windows (PowerShell):**
 ```powershell
-git clone https://github.com/Tami032/agy-tidy.git "$env:USERPROFILE\.gemini\config\plugins\agy-tidy"
+git clone https://github.com/tami302/agy-tidy.git "$env:USERPROFILE\.gemini\config\plugins\agy-tidy"
 ```
 
 Then restart Antigravity (or refresh **Customizations → Plugins**), enable **AGY Tidy**, and open the **AGY Tidy** side panel.
