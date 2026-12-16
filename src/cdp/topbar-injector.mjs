@@ -1,0 +1,302 @@
+// AGY Tidy — Passive Auto-Probe Topbar Capsule Injector (Zero Shortcut Tampering)
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { getMessages } from '../core/i18n.mjs';
+import {
+  CdpSession,
+  DEBUG_FLAGS_TEXT,
+  discoverActivePort,
+  listEligiblePages,
+  serializeForEval,
+} from './cdp-client.mjs';
+
+const BIND_CONV = '__agyTidyConvCall';
+
+export function loadTopbarAssets(uiDir) {
+  const js = fs.readFileSync(path.join(uiDir, 'topbar.js'), 'utf8');
+  const css = fs.readFileSync(path.join(uiDir, 'topbar.css'), 'utf8');
+  const version = crypto.createHash('sha256').update(js).update(css).digest('hex').slice(0, 12);
+  return { js, css, version };
+}
+
+export function createTopbarInjector({
+  uiDir,
+  convBridge,
+  getPrefs,
+  log = () => {},
+  pollMs = 4000,
+  overridePort = null,
+  portFile = null,
+  onMutated = null,
+} = {}) {
+  const assets = loadTopbarAssets(uiDir);
+  const sessions = new Map();
+  let running = false;
+  let scanBusy = false;
+  let pollTimer = null;
+  let lastPort = null;
+  let lastError = '';
+
+  function buildClientPayload() {
+    const prefs = getPrefs();
+    return {
+      enabled: prefs.topbarCapsule !== false,
+      locale: prefs.locale,
+      messages: getMessages(prefs.locale),
+      css: assets.css,
+    };
+  }
+
+  function getHealth() {
+    const prefs = getPrefs();
+    const enabled = prefs.topbarCapsule !== false;
+    const attachedPages = sessions.size;
+    let state = 'no-debug-port';
+    if (!enabled) state = 'disabled';
+    else if (attachedPages > 0) state = 'connected';
+    else if (lastError) state = 'error';
+    return {
+      state,
+      enabled,
+      attachedPages,
+      port: lastPort,
+      debugFlags: DEBUG_FLAGS_TEXT,
+      error: state === 'error' ? lastError : '',
+    };
+  }
+
+  async function ensureBinding(entry) {
+    if (!entry.session || entry.session.closed) return;
+    await entry.session.send('Runtime.enable').catch(() => {});
+    await entry.session.send('Page.enable').catch(() => {});
+    await entry.session.send('Runtime.addBinding', { name: BIND_CONV }).catch(() => {});
+  }
+
+  async function injectPage(entry) {
+    if (!running || !entry.session || entry.session.closed || entry.injectBusy) return;
+    entry.injectBusy = true;
+    try {
+      await ensureBinding(entry);
+      const payload = buildClientPayload();
+      if (!payload.enabled) {
+        await entry.session.fireAndForget('window.__agyTidyTopbar?.destroy?.()');
+        return;
+      }
+      const initArg = serializeForEval(payload);
+      await entry.session.evaluate(
+        `(() => {
+          try {
+            if (window.__agyTidyTopbar && window.__agyTidyTopbarVer !== ${JSON.stringify(assets.version)}) {
+              try { window.__agyTidyTopbar.destroy?.(); } catch {}
+              try { delete window.__agyTidyTopbar; } catch {}
+            }
+            ${assets.js}
+            window.__agyTidyTopbarVer = ${JSON.stringify(assets.version)};
+            window.__agyTidyTopbar?.init?.(${initArg});
+            return true;
+          } catch (e) {
+            window.__agyTidyTopbarError = String(e && e.stack || e);
+            return false;
+          }
+        })()`,
+        { timeoutMs: 4000 }
+      );
+    } catch (err) {
+      log(`[topbar] inject failed on ${entry.id}: ${err?.message || err}`);
+    } finally {
+      entry.injectBusy = false;
+    }
+  }
+
+  function scheduleReinject(entry, delayMs = 200) {
+    if (!running || entry.closed || !entry.session || entry.session.closed) return;
+    if (entry.reinjectTimer) clearTimeout(entry.reinjectTimer);
+    entry.reinjectTimer = setTimeout(() => {
+      entry.reinjectTimer = null;
+      void injectPage(entry);
+    }, delayMs);
+    entry.reinjectTimer.unref?.();
+  }
+
+  async function handleBindingCalled(entry, params) {
+    if (params?.name !== BIND_CONV) return;
+    const raw = params?.payload;
+    const ctxId = params?.executionContextId;
+    if (typeof raw !== 'string' || raw.length > 65536) return;
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    const id = Number(parsed?.id);
+    if (!Number.isSafeInteger(id)) return;
+    const res = await convBridge.handleRpc(parsed?.action, parsed?.payload || {});
+    if (res?.ok && (parsed?.action === 'set-mode' || parsed?.action === 'undo')) {
+      try { onMutated?.(); } catch {}
+    }
+    await entry.session.fireAndForget(
+      `window.__agyTidyConvResolve?.(${id}, ${serializeForEval(res)})`,
+      ctxId
+    );
+  }
+
+  async function attachPage(target) {
+    if (!running || sessions.has(target.id)) return;
+    let session;
+    try {
+      session = await CdpSession.connect(target.webSocketDebuggerUrl, 3000);
+    } catch {
+      return;
+    }
+    const entry = {
+      id: target.id,
+      session,
+      injectBusy: false,
+      reinjectTimer: null,
+      closed: false,
+    };
+    sessions.set(target.id, entry);
+    log(`[topbar] attached page ${target.id} (${target.title || target.url})`);
+
+    session.onClose = () => {
+      entry.closed = true;
+      if (entry.reinjectTimer) clearTimeout(entry.reinjectTimer);
+      sessions.delete(target.id);
+      log(`[topbar] detached page ${target.id}`);
+    };
+
+    session.on('Runtime.bindingCalled', (params) => {
+      void handleBindingCalled(entry, params).catch(() => {});
+    });
+
+    session.on('Page.frameNavigated', (params) => {
+      if (params?.frame && !params.frame.parentId) scheduleReinject(entry, 220);
+    });
+
+    session.on('Runtime.executionContextCreated', (params) => {
+      if (params?.context?.auxData?.isDefault && params.context.auxData.type === 'default') {
+        scheduleReinject(entry, 160);
+      }
+    });
+
+    await injectPage(entry);
+  }
+
+  async function broadcastState() {
+    if (!running) return;
+    const payload = buildClientPayload();
+    if (!payload.enabled) {
+      for (const entry of sessions.values()) {
+        if (!entry.session || entry.session.closed) continue;
+        await entry.session.fireAndForget('window.__agyTidyTopbar?.destroy?.()');
+      }
+      return;
+    }
+    if (sessions.size === 0) {
+      void scan();
+      return;
+    }
+    const expr = `window.__agyTidyTopbar?.applyState?.(${serializeForEval(payload)})`;
+    for (const entry of sessions.values()) {
+      if (!entry.session || entry.session.closed) continue;
+      const alive = await entry.session
+        .evaluate('Boolean(window.__agyTidyTopbar && window.__agyTidyTopbar.alive)', { timeoutMs: 2000 })
+        .catch(() => false);
+      if (alive) void entry.session.fireAndForget(expr);
+      else void injectPage(entry);
+    }
+  }
+
+  async function notifyExternalChange() {
+    if (!running || sessions.size === 0) return;
+    for (const entry of sessions.values()) {
+      if (!entry.session || entry.session.closed) continue;
+      void entry.session.fireAndForget('window.__agyTidyTopbar?.refresh?.()');
+    }
+  }
+
+  async function scan() {
+    if (!running || scanBusy) return;
+    const prefs = getPrefs();
+    if (prefs.topbarCapsule === false) {
+      lastError = '';
+      return;
+    }
+    scanBusy = true;
+    try {
+      const port = discoverActivePort({ overridePort, customPortFile: portFile });
+      lastPort = port;
+      if (!port) {
+        lastError = '';
+        return;
+      }
+      let pages;
+      try {
+        pages = await listEligiblePages(port);
+        lastError = '';
+      } catch (err) {
+        lastError = String(err?.message || err);
+        return;
+      }
+      for (const page of pages) {
+        if (!sessions.has(page.id)) {
+          await attachPage(page);
+        } else {
+          const entry = sessions.get(page.id);
+          if (entry && !entry.injectBusy && !entry.session.closed) {
+            const alive = await entry.session
+              .evaluate('Boolean(window.__agyTidyTopbar && window.__agyTidyTopbar.alive)', { timeoutMs: 2000 })
+              .catch(() => false);
+            if (!alive) await injectPage(entry);
+          }
+        }
+      }
+    } finally {
+      scanBusy = false;
+    }
+  }
+
+  async function start() {
+    if (running) return;
+    running = true;
+    await scan();
+    const tick = () => {
+      if (!running) return;
+      const delay = sessions.size > 0 ? Math.max(pollMs * 12, 45000) : pollMs;
+      pollTimer = setTimeout(() => {
+        pollTimer = null;
+        void scan().catch(() => {}).finally(tick);
+      }, delay);
+      pollTimer.unref?.();
+    };
+    tick();
+  }
+
+  async function stop() {
+    if (!running) return;
+    running = false;
+    if (pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    for (const entry of sessions.values()) {
+      if (entry.reinjectTimer) clearTimeout(entry.reinjectTimer);
+      try {
+        await entry.session.fireAndForget('window.__agyTidyTopbar?.destroy?.()');
+      } catch {}
+      entry.session.close();
+    }
+    sessions.clear();
+  }
+
+  return {
+    start,
+    stop,
+    scan,
+    broadcastState,
+    notifyExternalChange,
+    getHealth,
+  };
+}

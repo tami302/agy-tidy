@@ -1,0 +1,72 @@
+// AGY Tidy — Atomic JSON Storage & Cross-Platform Data Paths (Zero Dependencies)
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { detectDefaultLocale, normalizeLocale } from './i18n.mjs';
+
+export function resolveDataDir(customDir = '') {
+  if (customDir) return path.resolve(customDir);
+  if (process.env.AGY_TIDY_DATA_DIR) return path.resolve(process.env.AGY_TIDY_DATA_DIR);
+  return path.join(os.homedir(), '.gemini', 'config', 'agy-tidy');
+}
+
+export function readJsonSafeSync(filePath, fallback = null) {
+  try {
+    if (!fs.existsSync(filePath)) return fallback;
+    const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+
+export function writeJsonAtomicSync(filePath, value) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tmp, filePath);
+}
+
+export function createPreferencesStore(filePath, { env = process.env } = {}) {
+  const defaultPrefs = () => ({
+    locale: detectDefaultLocale(env),
+    topbarCapsule: true,
+  });
+
+  function load() {
+    const raw = readJsonSafeSync(filePath, null);
+    const base = defaultPrefs();
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return base;
+    return {
+      locale: raw.locale ? normalizeLocale(raw.locale) : base.locale,
+      topbarCapsule: raw.topbarCapsule !== false,
+    };
+  }
+
+  let current = load();
+
+  function get() {
+    return { ...current };
+  }
+
+  function update(patch = {}) {
+    const next = { ...current };
+    if (patch && typeof patch === 'object') {
+      if (typeof patch.locale === 'string' && patch.locale.trim()) {
+        next.locale = normalizeLocale(patch.locale);
+      }
+      if (typeof patch.topbarCapsule === 'boolean') {
+        next.topbarCapsule = patch.topbarCapsule;
+      }
+    }
+    current = next;
+    try {
+      writeJsonAtomicSync(filePath, current);
+    } catch {}
+    return get();
+  }
+
+  return { get, update };
+}
