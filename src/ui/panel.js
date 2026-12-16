@@ -11,8 +11,23 @@
   let conversations = [];
   let historyItems = [];
   let activeTab = 'chats';
-  let filterMode = 'open';
+  let filterMode = 'all';
   let searchQuery = '';
+
+  function syncHostTheme() {
+    const html = document.documentElement;
+    const cls = `${html.className || ''} ${document.body?.className || ''}`.toLowerCase();
+    const cs = (html.style?.colorScheme || '').toLowerCase();
+    if (cls.includes('light') || cs === 'light') {
+      html.setAttribute('data-at-theme', 'light');
+      return;
+    }
+    if (cls.includes('dark') || cs === 'dark') {
+      html.setAttribute('data-at-theme', 'dark');
+      return;
+    }
+    html.removeAttribute('data-at-theme');
+  }
   let guideOpen = false;
   let armedCid = '';
   let armedTimer = 0;
@@ -84,8 +99,9 @@
     $('tab-chats').textContent = msg.tabConversations || 'Chats';
     $('tab-history-label').textContent = msg.tabHistory || 'Undo History';
     $('safe-badge').textContent = msg.safeBadge || '';
-    $('flt-open').textContent = msg.filterAll || 'Open';
-    $('flt-pinned').textContent = msg.filterPinned || 'Pinned';
+    $('flt-all').textContent = msg.filterAll || 'All';
+    $('flt-permanent').textContent = msg.filterPermanent || '★ Pin';
+    $('flt-active').textContent = msg.filterActive || '▸ Active';
     $('flt-archived').textContent = msg.filterArchived || 'Archived';
     $('search-input').placeholder = msg.searchPlaceholder || 'Filter…';
 
@@ -129,8 +145,9 @@
     $('tab-history').setAttribute('aria-selected', activeTab === 'history' ? 'true' : 'false');
     $('pane-chats').hidden = activeTab !== 'chats';
     $('pane-history').hidden = activeTab !== 'history';
-    $('flt-open').setAttribute('data-active', filterMode === 'open' ? '1' : '0');
-    $('flt-pinned').setAttribute('data-active', filterMode === 'pinned' ? '1' : '0');
+    $('flt-all').setAttribute('data-active', filterMode === 'all' ? '1' : '0');
+    $('flt-permanent').setAttribute('data-active', filterMode === 'permanent' ? '1' : '0');
+    $('flt-active').setAttribute('data-active', filterMode === 'active' ? '1' : '0');
     $('flt-archived').setAttribute('data-active', filterMode === 'archived' ? '1' : '0');
   }
 
@@ -203,8 +220,9 @@
 
     const q = searchQuery.trim().toLowerCase();
     const filtered = conversations.filter((c) => {
-      if (filterMode === 'open' && c.archived) return false;
-      if (filterMode === 'pinned' && (c.archived || !c.pinned)) return false;
+      if (filterMode === 'all' && c.archived) return false;
+      if (filterMode === 'permanent' && c.mode !== 'star') return false;
+      if (filterMode === 'active' && c.mode !== 'active') return false;
       if (filterMode === 'archived' && !c.archived) return false;
       if (q && !(c.title || '').toLowerCase().includes(q)) return false;
       return true;
@@ -441,8 +459,9 @@
 
     $('tab-chats').addEventListener('click', () => { activeTab = 'chats'; renderTabs(); });
     $('tab-history').addEventListener('click', () => { activeTab = 'history'; renderTabs(); });
-    $('flt-open').addEventListener('click', () => { filterMode = 'open'; renderTabs(); renderConversations(); });
-    $('flt-pinned').addEventListener('click', () => { filterMode = 'pinned'; renderTabs(); renderConversations(); });
+    $('flt-all').addEventListener('click', () => { filterMode = 'all'; renderTabs(); renderConversations(); });
+    $('flt-permanent').addEventListener('click', () => { filterMode = 'permanent'; renderTabs(); renderConversations(); });
+    $('flt-active').addEventListener('click', () => { filterMode = 'active'; renderTabs(); renderConversations(); });
     $('flt-archived').addEventListener('click', () => { filterMode = 'archived'; renderTabs(); renderConversations(); });
     $('search-input').addEventListener('input', (e) => {
       searchQuery = e.target.value || '';
@@ -453,6 +472,10 @@
     });
   }
 
+  syncHostTheme();
+  try {
+    new MutationObserver(syncHostTheme).observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style'] });
+  } catch {}
   bindEvents();
   void refreshAll();
   setInterval(() => {
