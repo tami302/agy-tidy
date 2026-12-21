@@ -466,7 +466,7 @@
           renderConversations();
           renderHistory();
         } else {
-          showToast(msg.toastFailed || 'Update failed', true);
+          showToast(res?.error || msg.toastFailed || 'Update failed', true);
         }
       } finally {
         prefBusy = false;
@@ -509,7 +509,7 @@
           state = res.state;
           renderChrome();
         } else {
-          showToast(msg.toastFailed || 'Update failed', true);
+          showToast(res?.error || msg.toastFailed || 'Update failed', true);
         }
       } finally {
         prefBusy = false;

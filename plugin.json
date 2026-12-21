@@ -2,7 +2,7 @@
   "name": "agy-tidy",
   "displayName": "AGY Tidy",
   "description": "Zero-dependency conversation status capsule, pin/archive organizer, and 20-step undo history for Google Antigravity.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "author": {
     "name": "tami302",
     "url": "https://github.com/tami302"

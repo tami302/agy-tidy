@@ -1,6 +1,6 @@
 {
   "name": "agy-tidy",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Zero-dependency conversation status capsule, pin/archive organizer, and 20-step undo history for Google Antigravity.",
   "type": "module",
   "license": "MIT",

@@ -57,12 +57,19 @@ export function createAgyTidyRuntime(opts = {}) {
   const uiDir = opts.uiDir || UI_DIR;
   const log = opts.log || createLogger(path.join(dataDir, 'agy-tidy.log'));
   const pluginVersion = readPluginVersion();
+  const baseEnv = opts.env || process.env;
+  const standalonePreview = Boolean(opts.standalonePreview);
+  const allowPreviewLive = standalonePreview && baseEnv?.AGY_TIDY_PREVIEW_ALLOW_LIVE === '1';
+  const allowPreviewCdp = standalonePreview && baseEnv?.AGY_TIDY_PREVIEW_CDP === '1';
   const prefs = createPreferencesStore(path.join(dataDir, 'preferences.json'), {
-    env: opts.env || process.env,
+    env: baseEnv,
+    log,
   });
   const convBridge = createConvBridge({
     log,
-    getEnv: opts.getEnv || (() => process.env),
+    getEnv:
+      opts.getEnv ||
+      (standalonePreview && !allowPreviewLive ? () => ({}) : () => baseEnv),
     getLocale: () => prefs.get().locale,
     fetch: opts.fetch,
     historyPath: path.join(dataDir, 'history.json'),
@@ -128,12 +135,21 @@ export function createAgyTidyRuntime(opts = {}) {
         return { status: 200, data: res };
       }
       if (method === 'POST' && pathname === '/api/preferences') {
-        const next = prefs.update(body || {});
+        let next;
+        try {
+          next = prefs.update(body || {});
+        } catch (err) {
+          log(`[panel] preferences write failed: ${err?.message || err}`);
+          const msg = getMessages(prefs.get().locale);
+          return { status: 500, data: { ok: false, error: msg.toastSaveFailed } };
+        }
         await topbar.broadcastState();
         return { status: 200, data: { ok: true, preferences: next, state: getStatePayload() } };
       }
       if (method === 'POST' && pathname === '/api/probe') {
-        await topbar.scan();
+        if (!standalonePreview || allowPreviewCdp) {
+          await topbar.scan();
+        }
         return { status: 200, data: { ok: true, capsule: topbar.getHealth() } };
       }
       return { status: 404, data: { ok: false, error: 'not_found' } };
@@ -147,7 +163,7 @@ export function createAgyTidyRuntime(opts = {}) {
     return http.createServer(async (req, res) => {
       try {
         const host = req.headers.host || '';
-        if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host)) {
+        if (!/^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(host)) {
           res.writeHead(403);
           res.end();
           return;
@@ -266,10 +282,11 @@ if (isDirectRun()) {
     process.stderr.write(`AGY Tidy requires Node.js >= 22.0.0 (detected ${process.versions.node || 'unknown'}).\n`);
     process.exit(1);
   }
-  const runtime = createAgyTidyRuntime();
+  const isSidecarMode = Boolean(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT);
+  const runtime = createAgyTidyRuntime({ standalonePreview: !isSidecarMode });
   const { panelAssets, topbar, handleApi, log } = runtime;
 
-  if (process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
+  if (isSidecarMode) {
     const { SidecarApp, Response } = await loadSidecarSdk();
     const app = new SidecarApp();
 
@@ -314,7 +331,9 @@ if (isDirectRun()) {
     server.listen(port, '127.0.0.1', () => {
       process.stdout.write(`AGY Tidy standalone preview: http://127.0.0.1:${port}\n`);
     });
-    void topbar.start();
+    if (process.env.AGY_TIDY_PREVIEW_CDP === '1') {
+      void topbar.start();
+    }
     const shutdown = async () => {
       await topbar.stop();
       server.close(() => process.exit(0));

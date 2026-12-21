@@ -9,6 +9,50 @@ export const ACTIVE_PREFIX = '▸ ';
 export const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const MAX_HISTORY = 20;
 
+export function isLoopbackAddress(addr) {
+  const raw = String(addr || '').trim();
+  if (!raw || /[\s/@?\\#]/.test(raw)) return false;
+  try {
+    const u = new URL(`http://${raw}`);
+    if (u.protocol !== 'http:') return false;
+    if (u.username || u.password || u.pathname !== '/' || u.search || u.hash) return false;
+    const host = u.hostname.toLowerCase();
+    if (host !== '127.0.0.1' && host !== 'localhost' && host !== '[::1]' && host !== '::1') {
+      return false;
+    }
+    if (u.port) {
+      const p = Number(u.port);
+      if (!Number.isInteger(p) || p <= 0 || p > 65535) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveUpdatedStatus(updated, fallbackConv, fallbackPatch) {
+  const raw = updated?.conversation || updated;
+  const hasValidShape = Boolean(
+    raw &&
+      typeof raw === 'object' &&
+      GUID_RE.test(String(raw.id || '')) &&
+      raw.annotations &&
+      typeof raw.annotations === 'object'
+  );
+  if (hasValidShape) {
+    return deriveStatus(raw);
+  }
+  const merged = {
+    ...(fallbackConv && typeof fallbackConv === 'object' ? fallbackConv : {}),
+    id: String(fallbackConv?.id || ''),
+    annotations: {
+      ...(fallbackConv?.annotations || {}),
+      ...(fallbackPatch || {}),
+    },
+  };
+  return deriveStatus(merged);
+}
+
 export function isPermanentTitle(title) {
   const s = String(title || '').trimStart();
   return s.startsWith('★') || s.startsWith('//');
@@ -161,11 +205,13 @@ export function createConvBridge(opts = {}) {
   }
 
   function saveHistory() {
-    if (!historyPath) return;
+    if (!historyPath) return true;
     try {
       writeJsonAtomicSync(historyPath, history.slice(0, MAX_HISTORY));
+      return true;
     } catch (err) {
       log(`[conv-bridge] saveHistory failed: ${err?.message || err}`);
+      return false;
     }
   }
 
@@ -199,8 +245,8 @@ export function createConvBridge(opts = {}) {
     };
     history.unshift(entry);
     if (history.length > MAX_HISTORY) history.length = MAX_HISTORY;
-    saveHistory();
-    return entry;
+    const saved = saveHistory();
+    return { entry, saved };
   }
 
   async function callApi(method, payload) {
@@ -212,6 +258,9 @@ export function createConvBridge(opts = {}) {
     const csrf = String(env.ANTIGRAVITY_CSRF_TOKEN || '').trim();
     if (!addr || !csrf) {
       throw new Error('NO_LS_ENV');
+    }
+    if (!isLoopbackAddress(addr)) {
+      throw new Error('Refusing non-loopback ConversationService address');
     }
     const url = `http://${addr}/product.v1.ConversationService/${method}`;
     const res = await fetchFn(url, {
@@ -282,28 +331,69 @@ export function createConvBridge(opts = {}) {
       if (!target) {
         return { ok: false, error: msg.histEmpty, history: localizeHistory(locale) };
       }
+      if (target.undone) {
+        return {
+          ok: false,
+          conflict: 'already_undone',
+          error: msg.toastUndoAlreadyDone,
+          history: localizeHistory(locale),
+        };
+      }
       if (!GUID_RE.test(String(target.cid || ''))) {
         return { ok: false, error: 'invalid_cid' };
       }
+      const targetIdx = history.indexOf(target);
+      const hasNewerForCid = history.some(
+        (h, idx) => idx < targetIdx && !h.undone && h.cid === target.cid
+      );
+      if (hasNewerForCid) {
+        return {
+          ok: false,
+          conflict: 'out_of_order',
+          error: msg.toastUndoOutOfOrder,
+          history: localizeHistory(locale),
+        };
+      }
       try {
+        const curData = await callApi('GetConversation', { conversationId: target.cid });
+        const curConv = curData?.conversation || curData;
+        const curSt = deriveStatus(curConv);
+        const expectedTitle = String(target.next?.title || '').trim();
+        const expectedPinned = Boolean(target.next?.pinned);
+        const expectedArchived = Boolean(target.next?.archived);
+        if (
+          curSt.title !== expectedTitle ||
+          curSt.pinned !== expectedPinned ||
+          curSt.archived !== expectedArchived
+        ) {
+          return {
+            ok: false,
+            conflict: 'state_changed',
+            error: msg.toastUndoConflict,
+            status: curSt,
+            history: localizeHistory(locale),
+          };
+        }
+        const restorePatch = {
+          title: target.prev.title,
+          pinned: Boolean(target.prev.pinned),
+          archived: Boolean(target.prev.archived),
+        };
         const updated = await callApi('UpdateConversation', {
           conversationId: target.cid,
-          annotations: {
-            title: target.prev.title,
-            pinned: Boolean(target.prev.pinned),
-            archived: Boolean(target.prev.archived),
-          },
+          annotations: restorePatch,
         });
         target.undone = true;
         target.undoneAt = Date.now();
-        saveHistory();
-        const nextConv = updated?.conversation || updated;
+        const saved = saveHistory();
+        const nextSt = resolveUpdatedStatus(updated, curConv, restorePatch);
         return {
           ok: true,
           restoredCid: target.cid,
           entry: { ...target, label: (target.labelKey && msg[target.labelKey]) || target.label },
-          status: deriveStatus(nextConv),
+          status: nextSt,
           history: localizeHistory(locale),
+          ...(saved ? {} : { historyPersistError: true }),
         };
       } catch (err) {
         const em = String(err?.message || err);
@@ -340,13 +430,13 @@ export function createConvBridge(opts = {}) {
           conversationId: cid,
           annotations: plan.patch,
         });
-        const nextConv = updated?.conversation || updated;
-        const nextSt = deriveStatus(nextConv);
+        const nextSt = resolveUpdatedStatus(updated, conv, plan.patch);
         // Only record destructive/demoting transitions (Done, Archive, or toggling off Star/Active)
         const shouldRecord = mode === 'normal' || mode === 'archive' || Boolean(plan.toggledOff);
-        const entry = shouldRecord
+        const rec = shouldRecord
           ? recordChange(prevSt, nextSt, mode, plan.labelKey, plan.label)
           : null;
+        const entry = rec?.entry || null;
         return {
           ok: true,
           toggledOff: Boolean(plan.toggledOff),
@@ -354,6 +444,7 @@ export function createConvBridge(opts = {}) {
           entryId: entry?.id || '',
           historyCount: history.filter((h) => !h.undone).length,
           history: localizeHistory(locale),
+          ...(rec && !rec.saved ? { historyPersistError: true } : {}),
         };
       }
       return { ok: false, error: `unknown_action:${action}` };
@@ -369,10 +460,9 @@ export function createConvBridge(opts = {}) {
     callApi,
     isConfigured: () => {
       const env = getEnv() || {};
-      return Boolean(
-        String(env.ANTIGRAVITY_LS_ADDRESS || '').trim() &&
-          String(env.ANTIGRAVITY_CSRF_TOKEN || '').trim()
-      );
+      const addr = String(env.ANTIGRAVITY_LS_ADDRESS || '').trim();
+      const csrf = String(env.ANTIGRAVITY_CSRF_TOKEN || '').trim();
+      return Boolean(addr && csrf && isLoopbackAddress(addr));
     },
   };
 }

@@ -56,7 +56,7 @@ export function writeJsonAtomicSync(filePath, value) {
   }
 }
 
-export function createPreferencesStore(filePath, { env = process.env } = {}) {
+export function createPreferencesStore(filePath, { env = process.env, log = () => {} } = {}) {
   const defaultPrefs = () => ({
     locale: detectDefaultLocale(env),
     topbarCapsule: true,
@@ -88,10 +88,13 @@ export function createPreferencesStore(filePath, { env = process.env } = {}) {
         next.topbarCapsule = patch.topbarCapsule;
       }
     }
-    current = next;
     try {
-      writeJsonAtomicSync(filePath, current);
-    } catch {}
+      writeJsonAtomicSync(filePath, next);
+    } catch (err) {
+      log(`[storage] failed to save preferences to ${filePath}: ${err?.message || err}`);
+      throw err;
+    }
+    current = next;
     return get();
   }
 

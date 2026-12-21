@@ -18,8 +18,9 @@ export function resolvePortFileCandidates(platform = process.platform, env = pro
 }
 
 export function discoverActivePort({ overridePort = null, customPortFile = null, env = process.env } = {}) {
-  if (overridePort && Number.isInteger(Number(overridePort)) && Number(overridePort) > 0) {
-    return Number(overridePort);
+  if (overridePort != null && overridePort !== '') {
+    const p = Number(overridePort);
+    if (Number.isInteger(p) && p > 0 && p <= 65535) return p;
   }
   const envPort = env?.AGY_CDP_PORT || env?.AG_CDP_PORT;
   if (envPort) {

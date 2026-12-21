@@ -28,7 +28,7 @@
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         if (pending.delete(id)) resolve({ ok: false, timeout: true });
-      }, 8000);
+      }, 18000);
       pending.set(id, { resolve, timer });
       try {
         W.__agyTidyConvCall(JSON.stringify({ id, action, payload: { ...payload, locale } }));

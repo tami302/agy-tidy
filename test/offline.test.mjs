@@ -7,6 +7,7 @@ import {
   computeModePatch,
   createConvBridge,
   deriveStatus,
+  isLoopbackAddress,
   isPermanentTitle,
   MAX_HISTORY,
   stripAllPrefixes,
@@ -438,4 +439,184 @@ test('standalone server handles malformed URLs gracefully without crashing', asy
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('undo guards against external edits, out-of-order per-cid undo, and double undo while allowing independent cids', async () => {
+  const tmp = makeTmpDir();
+  const historyPath = path.join(tmp, 'history.json');
+  const mock = createMockConversationServer({
+    [CID_1]: { id: CID_1, annotations: { title: '▸ Fix login', pinned: true, archived: false } },
+    [CID_2]: { id: CID_2, annotations: { title: '▸ Build CLI', pinned: true, archived: false } },
+  });
+  const env = { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5387', ANTIGRAVITY_CSRF_TOKEN: 'tok' };
+  const bridge = createConvBridge({ getEnv: () => env, getLocale: () => 'en', fetch: mock.mockFetch, historyPath });
+
+  // A: CID_1 Done -> B: CID_1 Archive -> C: CID_2 Done
+  const stepA = await bridge.handleRpc('set-mode', { cid: CID_1, mode: 'normal' });
+  const stepB = await bridge.handleRpc('set-mode', { cid: CID_1, mode: 'archive' });
+  const stepC = await bridge.handleRpc('set-mode', { cid: CID_2, mode: 'normal' });
+  assert.ok(stepA.entryId && stepB.entryId && stepC.entryId);
+
+  // Out-of-order undo on CID_1 (trying A while B is still active) is blocked
+  const outOfOrder = await bridge.handleRpc('undo', { entryId: stepA.entryId });
+  assert.equal(outOfOrder.ok, false);
+  assert.equal(outOfOrder.conflict, 'out_of_order');
+
+  // External manual rename on CID_2 blocks undo of C and preserves the manual title
+  mock.store.set(CID_2, {
+    id: CID_2,
+    annotations: { title: 'Manually Renamed CLI', pinned: false, archived: false },
+  });
+  const conflictUndo = await bridge.handleRpc('undo', { entryId: stepC.entryId });
+  assert.equal(conflictUndo.ok, false);
+  assert.equal(conflictUndo.conflict, 'state_changed');
+  assert.equal(mock.store.get(CID_2).annotations.title, 'Manually Renamed CLI');
+
+  // Undoing CID_1's latest entry B succeeds even though CID_2 has a newer entry C
+  const undoB = await bridge.handleRpc('undo', { entryId: stepB.entryId });
+  assert.equal(undoB.ok, true);
+  assert.equal(undoB.status.archived, false);
+
+  // Double undo on B is rejected
+  const doubleUndo = await bridge.handleRpc('undo', { entryId: stepB.entryId });
+  assert.equal(doubleUndo.ok, false);
+  assert.equal(doubleUndo.conflict, 'already_undone');
+
+  // Now A is the newest active entry for CID_1 and can be undone cleanly
+  const undoA = await bridge.handleRpc('undo', { entryId: stepA.entryId });
+  assert.equal(undoA.ok, true);
+  assert.equal(undoA.status.title, '▸ Fix login');
+  assert.equal(undoA.status.pinned, true);
+
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('ConversationService bridge enforces strict loopback-only ANTIGRAVITY_LS_ADDRESS', async () => {
+  assert.equal(isLoopbackAddress('127.0.0.1:5387'), true);
+  assert.equal(isLoopbackAddress('localhost:8080'), true);
+  assert.equal(isLoopbackAddress('[::1]:5387'), true);
+  assert.equal(isLoopbackAddress('evil.example:80'), false);
+  assert.equal(isLoopbackAddress('127.0.0.1@evil.example:80'), false);
+  assert.equal(isLoopbackAddress('127.0.0.1/path'), false);
+  assert.equal(isLoopbackAddress('127.0.0.1:70000'), false);
+  assert.equal(isLoopbackAddress('127.0.0.2:80'), false);
+
+  let fetchCalls = 0;
+  const bridge = createConvBridge({
+    getEnv: () => ({ ANTIGRAVITY_LS_ADDRESS: 'evil.example:80', ANTIGRAVITY_CSRF_TOKEN: 'secret-tok' }),
+    fetch: async () => {
+      fetchCalls++;
+      return new Response('{}', { status: 200 });
+    },
+  });
+
+  assert.equal(bridge.isConfigured(), false);
+  await assert.rejects(() => bridge.callApi('ListConversations', {}), /non-loopback/i);
+  const rpcRes = await bridge.handleRpc('list-conversations');
+  assert.equal(rpcRes.ok, false);
+  assert.match(rpcRes.error, /non-loopback/i);
+  assert.equal(fetchCalls, 0);
+});
+
+test('standalonePreview runtime isolates live LS tokens and skips CDP probe by default', async () => {
+  const tmp = makeTmpDir();
+  const runtime = createAgyTidyRuntime({
+    dataDir: tmp,
+    standalonePreview: true,
+    env: {
+      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5387',
+      ANTIGRAVITY_CSRF_TOKEN: 'live-secret',
+    },
+    portFile: path.join(tmp, 'missing-port'),
+  });
+
+  try {
+    const state = runtime.getStatePayload();
+    assert.equal(state.apiConfigured, false);
+
+    const setRes = await runtime.handleApi('POST', '/api/set-mode', { cid: CID_1, mode: 'archive' });
+    assert.equal(setRes.data.ok, false);
+    assert.equal(setRes.data.error, 'NO_LS_ENV');
+
+    const probeRes = await runtime.handleApi('POST', '/api/probe');
+    assert.equal(probeRes.status, 200);
+    assert.equal(probeRes.data.capsule.state, 'no-debug-port');
+  } finally {
+    await runtime.topbar.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('UpdateConversation empty/partial response falls back safely without blanking status', async () => {
+  const tmp = makeTmpDir();
+  const historyPath = path.join(tmp, 'history.json');
+  const current = {
+    id: CID_1,
+    annotations: { title: '▸ Ship v1', pinned: true, archived: false },
+    state: { updateTime: '2026-12-21T10:00:00Z' },
+  };
+  const bridge = createConvBridge({
+    getEnv: () => ({ ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5387', ANTIGRAVITY_CSRF_TOKEN: 'tok' }),
+    historyPath,
+    fetch: async (url, init = {}) => {
+      const method = new URL(url).pathname.split('/').pop();
+      const body = init.body ? JSON.parse(init.body) : {};
+      if (method === 'GetConversation') {
+        return new Response(JSON.stringify({ conversation: current }), { status: 200 });
+      }
+      if (method === 'UpdateConversation') {
+        current.annotations = { ...current.annotations, ...(body.annotations || {}) };
+        // Simulate minimal server response omitting conversation payload
+        return new Response(JSON.stringify({}), { status: 200 });
+      }
+      return new Response('err', { status: 400 });
+    },
+  });
+
+  const doneRes = await bridge.handleRpc('set-mode', { cid: CID_1, mode: 'normal' });
+  assert.equal(doneRes.ok, true);
+  assert.equal(doneRes.status.cid, CID_1);
+  assert.equal(doneRes.status.title, 'Ship v1');
+  assert.equal(doneRes.status.pinned, false);
+
+  const undoRes = await bridge.handleRpc('undo', { entryId: doneRes.entryId });
+  assert.equal(undoRes.ok, true);
+  assert.equal(undoRes.status.cid, CID_1);
+  assert.equal(undoRes.status.title, '▸ Ship v1');
+  assert.equal(undoRes.status.pinned, true);
+
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('overridePort enforces <= 65535 and preferences write failure surfaces error instead of silent success', async () => {
+  const tmp = makeTmpDir();
+  const missingPortFile = path.join(tmp, 'missing-port');
+  assert.equal(discoverActivePort({ overridePort: 70000, customPortFile: missingPortFile, env: {} }), null);
+  assert.equal(discoverActivePort({ overridePort: 0, customPortFile: missingPortFile, env: {} }), null);
+  assert.equal(discoverActivePort({ overridePort: 65535, customPortFile: missingPortFile, env: {} }), 65535);
+
+  // Force preferences.json write failure by pre-creating a directory at that exact path
+  const blockedPrefsPath = path.join(tmp, 'preferences.json');
+  fs.mkdirSync(blockedPrefsPath);
+  const logs = [];
+  const store = createPreferencesStore(blockedPrefsPath, {
+    env: { AGY_TIDY_LANG: 'en' },
+    log: (m) => logs.push(m),
+  });
+  assert.throws(() => store.update({ locale: 'zh-CN' }));
+  assert.equal(store.get().locale, 'en');
+  assert.ok(logs.some((l) => /failed to save preferences/i.test(l)));
+
+  const runtime = createAgyTidyRuntime({
+    dataDir: tmp,
+    env: { AGY_TIDY_LANG: 'en' },
+    portFile: missingPortFile,
+  });
+  const apiRes = await runtime.handleApi('POST', '/api/preferences', { locale: 'zh-CN' });
+  assert.equal(apiRes.status, 500);
+  assert.equal(apiRes.data.ok, false);
+  assert.ok(apiRes.data.error);
+
+  await runtime.topbar.stop();
+  fs.rmSync(tmp, { recursive: true, force: true });
 });
