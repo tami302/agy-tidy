@@ -79,6 +79,28 @@
   font-weight:600;
 }
 .agyt-done[data-on="1"]{color:var(--at-muted);opacity:.72}
+.agyt-settings{
+  box-sizing:border-box;
+  width:0;
+  min-width:0;
+  padding:0;
+  margin-right:-2px;
+  border-width:0;
+  opacity:0;
+  overflow:hidden;
+  pointer-events:none;
+  color:var(--at-muted);
+  transition:width 140ms ease,margin-right 140ms ease,opacity 120ms ease,background-color 120ms ease,color 120ms ease,border-color 120ms ease;
+}
+.agyt-settings svg{flex:none}
+.agyt-pill:hover .agyt-settings,
+.agyt-pill:focus-within .agyt-settings{
+  width:24px;
+  margin-right:0;
+  border-width:1px;
+  opacity:1;
+  pointer-events:auto;
+}
 .agyt-arch,.agyt-hist{padding:0 6px;color:var(--at-muted)}
 #agy-tidy-topbar[data-hist-open="1"] .agyt-hist{color:var(--at-accent);background:var(--at-hover)}
 .agyt-arch[data-armed="1"]{

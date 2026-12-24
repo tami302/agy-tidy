@@ -123,7 +123,13 @@ export function createAgyTidyRuntime(opts = {}) {
           mode: body?.mode,
           locale: prefs.get().locale,
         });
-        if (res?.ok) void topbar.notifyExternalChange();
+        if (res?.ok) {
+          void topbar.notifyExternalChange({
+            triggerSort: true,
+            mutatedStatus: res.status || null,
+            promoted: !res.toggledOff && (body?.mode === 'star' || body?.mode === 'active'),
+          });
+        }
         return { status: 200, data: res };
       }
       if (method === 'POST' && pathname === '/api/undo') {
@@ -131,10 +137,17 @@ export function createAgyTidyRuntime(opts = {}) {
           entryId: body?.entryId || '',
           locale: prefs.get().locale,
         });
-        if (res?.ok) void topbar.notifyExternalChange();
+        if (res?.ok) {
+          void topbar.notifyExternalChange({
+            triggerSort: true,
+            mutatedStatus: res.status || null,
+            promoted: false,
+          });
+        }
         return { status: 200, data: res };
       }
       if (method === 'POST' && pathname === '/api/preferences') {
+        const prevAutoSort = prefs.get().autoSortPinned;
         let next;
         try {
           next = prefs.update(body || {});
@@ -143,7 +156,10 @@ export function createAgyTidyRuntime(opts = {}) {
           const msg = getMessages(prefs.get().locale);
           return { status: 500, data: { ok: false, error: msg.toastSaveFailed } };
         }
-        await topbar.broadcastState();
+        const triggerSort =
+          next.autoSortPinned !== 'off' &&
+          (next.autoSortPinned !== prevAutoSort || Boolean(body?.sortNow));
+        await topbar.broadcastState({ triggerSort });
         return { status: 200, data: { ok: true, preferences: next, state: getStatePayload() } };
       }
       if (method === 'POST' && pathname === '/api/probe') {

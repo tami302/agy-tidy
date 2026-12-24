@@ -128,11 +128,26 @@
     const toggleBtn = $('capsule-toggle-btn');
     toggleBtn.textContent = cap.enabled ? (msg.capsuleToggleOff || 'Hide') : (msg.capsuleToggleOn || 'Enable');
 
-    const needsGuide = cap.enabled && cap.state !== 'connected';
+    const needsGuide = (cap.enabled && cap.state !== 'connected') || (state.preferences?.autoSortPinned !== 'off' && !cap.cdpConnected);
     const guideBtn = $('capsule-guide-btn');
     guideBtn.hidden = !needsGuide;
     guideBtn.textContent = guideOpen ? (msg.capsuleGuideHide || 'Hide guide') : (msg.capsuleGuideBtn || 'How to enable');
     if (!needsGuide) guideOpen = false;
+
+    const autoSort = state.preferences?.autoSortPinned || 'off';
+    const sortRow = $('autosort-row');
+    if (sortRow) sortRow.title = msg.autoSortTip || '';
+    $('autosort-label').textContent = msg.autoSortLabel || 'Auto-sort native sidebar';
+    $('sort-off').textContent = msg.autoSortOff || 'Off';
+    $('sort-star').textContent = msg.autoSortStarFirst || '★ Pin first';
+    $('sort-active').textContent = msg.autoSortActiveFirst || '▸ Active first';
+    $('sort-off').setAttribute('data-active', autoSort === 'off' ? '1' : '0');
+    $('sort-star').setAttribute('data-active', autoSort === 'star-first' ? '1' : '0');
+    $('sort-active').setAttribute('data-active', autoSort === 'active-first' ? '1' : '0');
+    const sortHint = $('autosort-hint');
+    const cdpReady = Boolean(cap.cdpConnected || cap.state === 'connected');
+    sortHint.textContent = msg.autoSortNeedDebug || '';
+    sortHint.hidden = autoSort === 'off' || cdpReady;
 
     const guideBox = $('guide-box');
     guideBox.hidden = !guideOpen;
@@ -515,6 +530,31 @@
         prefBusy = false;
       }
     });
+
+    async function setAutoSortMode(nextMode) {
+      if (prefBusy) return;
+      prefBusy = true;
+      try {
+        const res = await apiPost('/api/preferences', {
+          autoSortPinned: nextMode,
+          sortNow: nextMode !== 'off',
+        }).catch(() => null);
+        if (res?.ok && res.state) {
+          state = res.state;
+          renderChrome();
+          if (nextMode !== 'off' && (state.capsule?.cdpConnected || state.capsule?.state === 'connected')) {
+            showToast(msg.toastAutoSorted || 'Reordered native pinned sidebar');
+          }
+        } else {
+          showToast(res?.error || msg.toastFailed || 'Update failed', true);
+        }
+      } finally {
+        prefBusy = false;
+      }
+    }
+    $('sort-off').addEventListener('click', () => void setAutoSortMode('off'));
+    $('sort-star').addEventListener('click', () => void setAutoSortMode('star-first'));
+    $('sort-active').addEventListener('click', () => void setAutoSortMode('active-first'));
 
     $('capsule-guide-btn').addEventListener('click', () => {
       guideOpen = !guideOpen;

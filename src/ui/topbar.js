@@ -7,6 +7,9 @@
   const STYLE_ID = 'agy-tidy-topbar-css';
 
   let alive = false;
+  let showCapsule = true;
+  let autoSortPinned = 'off';
+  let eventsBound = false;
   let msg = {};
   let locale = 'en';
   const pending = new Map();
@@ -41,6 +44,7 @@
   }
 
   let root = null;
+  let settingsBtn = null;
   let starBtn = null;
   let activeBtn = null;
   let doneBtn = null;
@@ -78,6 +82,7 @@
   let hasValidPos = false;
   let colorMql = null;
 
+  const SETTINGS_SVG = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
   const ARCHIVE_SVG = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="5" rx="1"/><path d="M4 9v9a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9"/><path d="M10 13h4"/></svg>';
   const HISTORY_SVG = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg>';
 
@@ -250,6 +255,9 @@
           lastFetchAt = Date.now();
           renderState();
         }
+        if (autoSortPinned !== 'off') {
+          reorderPinned({ mutatedStatus: res.status || null, promoted: false });
+        }
         if (popOpen && Array.isArray(res.history)) renderHistory(res.history);
         const ttl = res.entry?.prev?.title || '';
         showToast(`${msg.toastRestored || 'Restored: '}${ttl.slice(0, 16)}`);
@@ -378,6 +386,11 @@
       doneBtn.textContent = msg.btnDone || 'Done';
       doneBtn.title = msg.tipDone || 'Done';
     }
+    if (settingsBtn) {
+      const tip = msg.tipSettings || 'Open AGY Tidy panel & settings';
+      settingsBtn.title = tip;
+      settingsBtn.setAttribute('aria-label', tip);
+    }
     if (histBtn) histBtn.title = msg.tipHistory || 'History';
     if (popHead) popHead.textContent = msg.histHeader || 'Recent status changes';
     if (!archArmed && archBtn) archBtn.title = msg.tipArchive || 'Archive';
@@ -462,6 +475,12 @@
         curStatus = res.status;
         lastFetchAt = Date.now();
         renderState();
+        if (autoSortPinned !== 'off') {
+          reorderPinned({
+            mutatedStatus: res.status,
+            promoted: !res.toggledOff && (mode === 'star' || mode === 'active'),
+          });
+        }
         const eid = res.entryId || '';
         if (mode === 'star') {
           showToast(res.toggledOff ? msg.toastStarOff : msg.toastStarOn, false, res.toggledOff ? eid : '');
@@ -481,6 +500,326 @@
     }
   }
 
+  function findHostHandles() {
+    const anchors = [
+      D.querySelector('[data-testid="toggle-aux-sidebar"]'),
+      D.querySelector('[data-testid="conversation-view"]'),
+      D.querySelector('[data-testid="conversation-list-sidebar"]'),
+      D.getElementById('root'),
+    ];
+    let store = null;
+    let ext = null;
+    for (const el of anchors) {
+      if (!el) continue;
+      const fk = Object.keys(el).find((k) => k.startsWith('__reactFiber$'));
+      if (!fk) continue;
+      let f = el[fk];
+      for (let i = 0; i < 320 && f && (!store || !ext); i++) {
+        const v = f.memoizedProps?.value;
+        if (v && typeof v === 'object') {
+          if (!store) {
+            if (typeof v.dispatch === 'function' && typeof v.getState === 'function') store = v;
+            else if (v.store && typeof v.store.dispatch === 'function' && typeof v.store.getState === 'function') store = v.store;
+          }
+          if (!ext && typeof v.get === 'function') {
+            try {
+              const cand = v.get('extensibility');
+              if (cand && typeof cand === 'object') ext = cand;
+            } catch {}
+          }
+        }
+        f = f.return;
+      }
+      if (store && ext) break;
+    }
+    return { store, ext };
+  }
+
+  function stripConvQuery(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== 'string') return '';
+    try {
+      const u = new URL(rawUrl);
+      u.searchParams.delete('conversationId');
+      return u.toString();
+    } catch {
+      return rawUrl.replace(/([?&])conversationId=[^&]*&?/g, '$1').replace(/[?&]$/, '');
+    }
+  }
+
+  function resolvePanelSidecarView(store, ext) {
+    const fallback = { sidecarId: 'agy-tidy/panel', path: '/', url: '', title: msg.appName || 'AGY Tidy' };
+    try {
+      const raw = ext?.provider?.getState?.();
+      const list = Array.isArray(raw) ? raw : Array.isArray(raw?.sidecars) ? raw.sidecars : [];
+      const item =
+        list.find((s) => s?.sidecarId === 'agy-tidy/panel') ||
+        list.find((s) => /agy-tidy/i.test(String(s?.sidecarId || '')) && s?.config?.uiConfig?.views?.length);
+      if (item) {
+        const views = item.config?.uiConfig?.views || [];
+        const v =
+          views.find((x) => x?.entrypoint === 1 || x?.entrypoint === 'SIDECAR_UI_ENTRYPOINT_AUX_PANE') ||
+          views[0] ||
+          {};
+        const viewPath = v.path || '/';
+        let url = '';
+        if (item.baseUrl && typeof ext?.resolveSidecarUrl === 'function') {
+          try {
+            url = ext.resolveSidecarUrl(item.baseUrl, viewPath) || '';
+          } catch {}
+        }
+        return {
+          sidecarId: item.sidecarId || fallback.sidecarId,
+          path: viewPath,
+          url,
+          title: v.title || item.config?.uiConfig?.displayName || item.config?.displayName || fallback.title,
+        };
+      }
+    } catch {}
+
+    try {
+      const panes = store?.getState?.()?.sidePanelV2?.conversationPanes || {};
+      for (const pane of Object.values(panes)) {
+        const candidates = [
+          ...(Array.isArray(pane?.tabs) ? pane.tabs : []),
+          ...(Array.isArray(pane?.closedTabs) ? pane.closedTabs.map((c) => c?.tab) : []),
+        ];
+        for (const tab of candidates) {
+          const sv = tab?.content?.type === 'sidecarView' ? tab.content.sidecarView : null;
+          if (sv && /agy-tidy/i.test(String(sv.sidecarId || '')) && sv.url) {
+            return {
+              sidecarId: sv.sidecarId || fallback.sidecarId,
+              path: sv.path || '/',
+              url: stripConvQuery(sv.url),
+              title: sv.title || fallback.title,
+            };
+          }
+        }
+      }
+    } catch {}
+
+    try {
+      const frames = D.querySelectorAll?.('iframe[data-testid="sidecar-iframe"]') || [];
+      for (const fr of frames) {
+        const src = fr.getAttribute?.('src') || fr.src || '';
+        const title = fr.getAttribute?.('title') || fr.title || '';
+        if (/agy-tidy/i.test(src) || /agy\s*tidy/i.test(title)) {
+          return {
+            ...fallback,
+            url: stripConvQuery(src),
+            title: title || fallback.title,
+          };
+        }
+      }
+    } catch {}
+
+    return fallback;
+  }
+
+  function classifyPinnedTitle(title) {
+    const t = String(title || '').trimStart();
+    if (t.startsWith('★') || t.startsWith('//')) return 'star';
+    if (t.startsWith('▸')) return 'active';
+    return 'other';
+  }
+
+  function computeNextPinnedOrder(prevOrder, pinnedItems, sortMode, promotedCid = '') {
+    const prevIndex = new Map();
+    if (Array.isArray(prevOrder)) {
+      for (let i = 0; i < prevOrder.length; i++) {
+        const id = prevOrder[i];
+        if (typeof id === 'string' && id && !prevIndex.has(id)) prevIndex.set(id, i);
+      }
+    }
+    const buckets = { star: [], active: [], other: [] };
+    for (const item of pinnedItems) {
+      buckets[classifyPinnedTitle(item.title)].push(item);
+    }
+    const compareWithin = (a, b) => {
+      if (promotedCid) {
+        if (a.cid === promotedCid && b.cid !== promotedCid) return -1;
+        if (b.cid === promotedCid && a.cid !== promotedCid) return 1;
+      }
+      const aPrev = prevIndex.has(a.cid) ? prevIndex.get(a.cid) : -1;
+      const bPrev = prevIndex.has(b.cid) ? prevIndex.get(b.cid) : -1;
+      if (aPrev >= 0 && bPrev >= 0) return aPrev - bPrev;
+      if (aPrev < 0 && bPrev >= 0) return -1;
+      if (aPrev >= 0 && bPrev < 0) return 1;
+      const aDom = typeof a.domIdx === 'number' && a.domIdx >= 0 ? a.domIdx : -1;
+      const bDom = typeof b.domIdx === 'number' && b.domIdx >= 0 ? b.domIdx : -1;
+      if (aDom >= 0 && bDom >= 0) return aDom - bDom;
+      if (aDom >= 0 && bDom < 0) return -1;
+      if (aDom < 0 && bDom >= 0) return 1;
+      if (a.modSec !== b.modSec) return (b.modSec || 0) - (a.modSec || 0);
+      return a.cid.localeCompare(b.cid);
+    };
+    buckets.star.sort(compareWithin);
+    buckets.active.sort(compareWithin);
+    buckets.other.sort(compareWithin);
+    const ordered =
+      sortMode === 'active-first'
+        ? [...buckets.active, ...buckets.star, ...buckets.other]
+        : [...buckets.star, ...buckets.active, ...buckets.other];
+    return ordered.map((item) => item.cid);
+  }
+
+  function findPinnedOrderHandles() {
+    const listEl = D.querySelector?.('[data-testid="conversation-list-sidebar"]');
+    if (!listEl) return { setPinnedOrder: null, setPinnedSortMode: null };
+    const fk = Object.keys(listEl).find((k) => k.startsWith('__reactFiber$'));
+    if (!fk) return { setPinnedOrder: null, setPinnedSortMode: null };
+    let f = listEl[fk];
+    let setPinnedOrder = null;
+    let setPinnedSortMode = null;
+    for (let depth = 0; depth < 64 && f && (!setPinnedOrder || !setPinnedSortMode); depth++) {
+      let h = f.memoizedState;
+      for (let hi = 0; hi < 2400 && h && (!setPinnedOrder || !setPinnedSortMode); hi++) {
+        const ms = h.memoizedState;
+        if (
+          Array.isArray(ms) &&
+          ms.length === 2 &&
+          typeof ms[0] === 'function' &&
+          Array.isArray(ms[1]) &&
+          ms[1].length >= 2 &&
+          typeof ms[1][0] === 'boolean' &&
+          typeof ms[1][1] === 'string'
+        ) {
+          if (!setPinnedOrder && ms[1][1] === 'pinned_conversations_order') {
+            setPinnedOrder = ms[0];
+          } else if (!setPinnedSortMode && ms[1][1] === 'pinned_conversations_sort') {
+            setPinnedSortMode = ms[0];
+          }
+        }
+        h = h.next;
+      }
+      f = f.return;
+    }
+    return { setPinnedOrder, setPinnedSortMode };
+  }
+
+  function reorderPinned(opts = {}) {
+    const mode = opts?.mode || autoSortPinned;
+    if (mode !== 'star-first' && mode !== 'active-first') return false;
+    const { store } = findHostHandles();
+    const { setPinnedOrder, setPinnedSortMode } = findPinnedOrderHandles();
+    if (!store || typeof setPinnedOrder !== 'function') return false;
+    const ts = store.getState?.()?.trajectorySummaries;
+    const summaries = ts?.summaries;
+    if (!summaries || typeof summaries !== 'object') return false;
+
+    const domIndex = new Map();
+    try {
+      const rows = D.querySelectorAll?.('[data-testid="conversation-row-sidebar"][data-pinned="true"]') || [];
+      let idx = 0;
+      for (const r of rows) {
+        const cid = r.getAttribute?.('data-cascade-id') || '';
+        if (cid && !domIndex.has(cid)) domIndex.set(cid, idx++);
+      }
+    } catch {}
+
+    const pinnedMap = new Map();
+    for (const [cid, s] of Object.entries(summaries)) {
+      const a = s?.annotations || {};
+      if (!a.pinned || a.archived) continue;
+      const title = String(a.title || s?.summary || '').trim();
+      const modSec = Number(s?.lastModifiedTime?.seconds || 0);
+      pinnedMap.set(cid, {
+        cid,
+        title,
+        domIdx: domIndex.has(cid) ? domIndex.get(cid) : -1,
+        modSec: Number.isFinite(modSec) ? modSec : 0,
+      });
+    }
+
+    const mut = opts?.mutatedStatus;
+    if (mut && typeof mut === 'object' && mut.cid) {
+      if (mut.pinned && !mut.archived) {
+        const existing = pinnedMap.get(mut.cid);
+        pinnedMap.set(mut.cid, {
+          cid: mut.cid,
+          title: String(mut.title || existing?.title || '').trim(),
+          domIdx: existing ? existing.domIdx : (domIndex.has(mut.cid) ? domIndex.get(mut.cid) : -1),
+          modSec: existing ? existing.modSec : Math.floor(Date.now() / 1000),
+        });
+      } else {
+        pinnedMap.delete(mut.cid);
+      }
+    }
+
+    if (!pinnedMap.size) return false;
+    const pinnedItems = [...pinnedMap.values()];
+    const promotedCid = opts?.promoted && mut?.cid && pinnedMap.has(mut.cid) ? mut.cid : '';
+
+    try {
+      if (typeof setPinnedSortMode === 'function') {
+        setPinnedSortMode((prev) => (prev === 'custom' ? prev : 'custom'));
+      }
+      setPinnedOrder((prevOrder) => {
+        const base = Array.isArray(prevOrder) ? prevOrder : [];
+        const next = computeNextPinnedOrder(base, pinnedItems, mode, promotedCid);
+        if (next.length === base.length && next.every((id, i) => id === base[i])) {
+          return prevOrder;
+        }
+        return next;
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function openSettingsPanel() {
+    setPopOpen(false);
+    clearArchArm();
+    const cid = curCid || getActiveConvId();
+    const { store, ext } = findHostHandles();
+    if (!cid || !store) {
+      showToast(msg.toastPanelUnavailable || 'Open AGY Tidy from the right side panel', true);
+      return false;
+    }
+    const view = resolvePanelSidecarView(store, ext);
+    const panelScope = { kind: 'cascadeId', cascadeId: cid };
+    const tabId = `sidecar__${view.sidecarId}__${view.path}`;
+    try {
+      const st = store.getState?.() || {};
+      const paneOpen = Boolean(st.sidePanel?.conversationPanes?.[cid]?.isPaneOpen);
+      const activeTabId = st.sidePanelV2?.conversationPanes?.[cid]?.activeTabId || '';
+      if (paneOpen && activeTabId === tabId) {
+        store.dispatch({
+          type: 'sidePanel/setSidePanelOpen',
+          payload: { panelScope, isOpen: false },
+        });
+        return true;
+      }
+      store.dispatch({
+        type: 'sidePanelV2/setContent',
+        payload: {
+          panelScope,
+          tabId,
+          content: {
+            type: 'sidecarView',
+            sidecarView: {
+              sidecarId: view.sidecarId,
+              path: view.path,
+              url: view.url,
+              title: view.title,
+            },
+          },
+        },
+      });
+      store.dispatch({
+        type: 'sidePanel/setSidePanelOpen',
+        payload: { panelScope, isOpen: true },
+      });
+      if (!view.url && typeof ext?.ensureSidecarStarted === 'function') {
+        try { Promise.resolve(ext.ensureSidecarStarted(view.sidecarId, cid)).catch(() => {}); } catch {}
+      }
+      return true;
+    } catch {
+      showToast(msg.toastPanelUnavailable || 'Open AGY Tidy from the right side panel', true);
+      return false;
+    }
+  }
+
   function mount() {
     if (!D.body || root?.isConnected) return;
     D.getElementById(ROOT_ID)?.remove();
@@ -491,6 +830,12 @@
 
     const pill = D.createElement('div');
     pill.className = 'agyt-pill';
+
+    settingsBtn = D.createElement('button');
+    settingsBtn.type = 'button';
+    settingsBtn.className = 'agyt-btn agyt-settings';
+    settingsBtn.innerHTML = SETTINGS_SVG;
+    settingsBtn.addEventListener('click', (e) => { e.stopPropagation(); openSettingsPanel(); });
 
     starBtn = D.createElement('button');
     starBtn.type = 'button';
@@ -518,7 +863,7 @@
     histBtn.innerHTML = HISTORY_SVG;
     histBtn.addEventListener('click', (e) => { e.stopPropagation(); void openHistory(); });
 
-    pill.append(starBtn, activeBtn, doneBtn, archBtn, histBtn);
+    pill.append(settingsBtn, starBtn, activeBtn, doneBtn, archBtn, histBtn);
 
     pop = D.createElement('div');
     pop.className = 'agyt-pop';
@@ -567,12 +912,14 @@
   const onScheme = () => { if (alive) syncTheme(); };
 
   function bindEvents() {
+    if (eventsBound) return;
+    eventsBound = true;
     W.addEventListener('resize', onResize);
     W.addEventListener('focus', onFocus);
     D.addEventListener('click', onClick, true);
     if (typeof ResizeObserver === 'function') {
       layoutRo = new ResizeObserver(() => {
-        if (alive) trackPositionFor(360);
+        if (alive && showCapsule) trackPositionFor(360);
       });
       syncLayoutObservers();
     }
@@ -580,13 +927,13 @@
       colorMql = W.matchMedia?.('(prefers-color-scheme: dark)');
       colorMql?.addEventListener?.('change', onScheme);
     } catch {}
-    themeObs = new MutationObserver(() => { if (alive) syncTheme(); });
+    themeObs = new MutationObserver(() => { if (alive && showCapsule) syncTheme(); });
     if (D.documentElement) themeObs.observe(D.documentElement, { attributes: true, attributeFilter: ['class', 'style', 'data-ag-cs-theme'] });
     if (D.body) themeObs.observe(D.body, { attributes: true, attributeFilter: ['class'] });
     const watchRoot = D.getElementById('root') || D.body;
     if (watchRoot) {
       obs = new MutationObserver(() => {
-        if (!alive) return;
+        if (!alive || !showCapsule) return;
         const cidChanged = getActiveConvId() !== curCid;
         const curMore = D.querySelector('[data-testid="titlebar-more-actions"]');
         const curCv = D.querySelector('[data-testid="conversation-view"]');
@@ -600,48 +947,9 @@
     }
   }
 
-  function applyState(payload) {
-    if (!alive || !payload) return;
-    if (payload.enabled === false) {
-      destroy();
-      return;
-    }
-    if (payload.locale) locale = payload.locale;
-    if (payload.messages) msg = payload.messages;
-    if (payload.css) ensureStyle(payload.css);
-    mount();
-    syncTheme();
-    renderState();
-    syncLayoutObservers();
-    trackPositionFor(320);
-  }
-
-  function init(payload) {
-    if (alive) {
-      applyState(payload);
-      return;
-    }
-    alive = true;
-    applyState(payload);
-    bindEvents();
-  }
-
-  function destroy() {
-    if (!alive) return;
-    alive = false;
-    setPopOpen(false);
-    if (syncTimer) { clearTimeout(syncTimer); syncTimer = 0; }
-    if (archTimer) { clearTimeout(archTimer); archTimer = 0; }
-    if (toastTimer) { clearTimeout(toastTimer); toastTimer = 0; }
-    if (trackRaf) { W.cancelAnimationFrame(trackRaf); trackRaf = 0; }
-    trackUntil = 0;
-    stableFrames = 0;
-    for (const p of pending.values()) {
-      clearTimeout(p.timer);
-      try { p.resolve({ ok: false, destroyed: true }); } catch {}
-    }
-    pending.clear();
-    try { delete W.__agyTidyConvResolve; } catch {}
+  function unbindEvents() {
+    if (!eventsBound) return;
+    eventsBound = false;
     W.removeEventListener('resize', onResize);
     W.removeEventListener('focus', onFocus);
     D.removeEventListener('click', onClick, true);
@@ -652,20 +960,95 @@
     observedEls.clear();
     lastConvView = lastMoreBtn = null;
     obs = themeObs = layoutRo = colorMql = null;
+  }
+
+  function unmountCapsule() {
+    setPopOpen(false);
+    if (syncTimer) { clearTimeout(syncTimer); syncTimer = 0; }
+    if (archTimer) { clearTimeout(archTimer); archTimer = 0; }
+    if (toastTimer) { clearTimeout(toastTimer); toastTimer = 0; }
+    if (trackRaf) { W.cancelAnimationFrame(trackRaf); trackRaf = 0; }
+    trackUntil = 0;
+    stableFrames = 0;
+    unbindEvents();
     hasValidPos = false;
     lastPosKey = '';
     try { root?.remove(); } catch {}
     try { D.getElementById(STYLE_ID)?.remove(); } catch {}
-    root = starBtn = activeBtn = doneBtn = archBtn = histBtn = pop = popHead = popList = toast = toastMsg = toastUndo = null;
+    root = settingsBtn = starBtn = activeBtn = doneBtn = archBtn = histBtn = pop = popHead = popList = toast = toastMsg = toastUndo = null;
     curCid = '';
     curStatus = null;
+  }
+
+  function applyState(payload) {
+    if (!alive || !payload) return;
+    const nextShowCapsule =
+      payload.showCapsule !== undefined ? Boolean(payload.showCapsule) : payload.enabled !== false;
+    const nextAutoSort =
+      payload.autoSortPinned === 'star-first' || payload.autoSortPinned === 'active-first'
+        ? payload.autoSortPinned
+        : 'off';
+    showCapsule = nextShowCapsule;
+    autoSortPinned = nextAutoSort;
+    if (!showCapsule && autoSortPinned === 'off') {
+      destroy();
+      return;
+    }
+    if (payload.locale) locale = payload.locale;
+    if (payload.messages) msg = payload.messages;
+    if (showCapsule) {
+      if (payload.css) ensureStyle(payload.css);
+      mount();
+      bindEvents();
+      syncTheme();
+      renderState();
+      syncLayoutObservers();
+      trackPositionFor(320);
+    } else {
+      unmountCapsule();
+    }
+    if (payload.triggerSort && autoSortPinned !== 'off') {
+      reorderPinned();
+    }
+  }
+
+  function init(payload) {
+    if (alive) {
+      applyState(payload);
+      return;
+    }
+    alive = true;
+    applyState(payload);
+  }
+
+  function destroy() {
+    if (!alive) return;
+    alive = false;
+    showCapsule = false;
+    autoSortPinned = 'off';
+    unmountCapsule();
+    for (const p of pending.values()) {
+      clearTimeout(p.timer);
+      try { p.resolve({ ok: false, destroyed: true }); } catch {}
+    }
+    pending.clear();
+    try { delete W.__agyTidyConvResolve; } catch {}
   }
 
   W.__agyTidyTopbar = {
     get alive() { return alive; },
     init,
     applyState,
-    refresh: () => scheduleSync(true),
+    reorderPinned,
+    refresh: (opts = {}) => {
+      if (showCapsule) scheduleSync(true);
+      if (opts?.triggerSort && autoSortPinned !== 'off') {
+        reorderPinned({
+          mutatedStatus: opts.mutatedStatus || null,
+          promoted: Boolean(opts.promoted),
+        });
+      }
+    },
     destroy,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

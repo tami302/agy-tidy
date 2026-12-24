@@ -51,10 +51,22 @@ export function createTopbarInjector({
   let lastError = '';
   let hostFonts = { sans: '', mono: '' };
 
+  function isAutoSortEnabled(prefs) {
+    return prefs?.autoSortPinned === 'star-first' || prefs?.autoSortPinned === 'active-first';
+  }
+
+  function needsCdp(prefs) {
+    return prefs?.topbarCapsule !== false || isAutoSortEnabled(prefs);
+  }
+
   function buildClientPayload() {
     const prefs = getPrefs();
+    const showCapsule = prefs.topbarCapsule !== false;
+    const autoSortPinned = isAutoSortEnabled(prefs) ? prefs.autoSortPinned : 'off';
     return {
-      enabled: prefs.topbarCapsule !== false,
+      enabled: showCapsule || autoSortPinned !== 'off',
+      showCapsule,
+      autoSortPinned,
       locale: prefs.locale,
       messages: getMessages(prefs.locale),
       css: assets.css,
@@ -72,6 +84,7 @@ export function createTopbarInjector({
     return {
       state,
       enabled,
+      cdpConnected: attachedPages > 0,
       attachedPages,
       port: lastPort,
       debugFlags: DEBUG_FLAGS_TEXT,
@@ -203,14 +216,14 @@ export function createTopbarInjector({
   }
 
   async function attachPage(target) {
-    if (!running || sessions.has(target.id) || getPrefs().topbarCapsule === false) return;
+    if (!running || sessions.has(target.id) || !needsCdp(getPrefs())) return;
     let session;
     try {
       session = await connectSessionFn(target.webSocketDebuggerUrl, 3000);
     } catch {
       return;
     }
-    if (!running || sessions.has(target.id) || getPrefs().topbarCapsule === false) {
+    if (!running || sessions.has(target.id) || !needsCdp(getPrefs())) {
       try { session.close?.(); } catch {}
       return;
     }
@@ -248,7 +261,7 @@ export function createTopbarInjector({
     await injectPage(entry);
   }
 
-  async function broadcastState() {
+  async function broadcastState({ triggerSort = false } = {}) {
     if (!running) return;
     const payload = buildClientPayload();
     if (!payload.enabled) {
@@ -258,31 +271,41 @@ export function createTopbarInjector({
     }
     if (sessions.size === 0) {
       await scan();
+      if (triggerSort && payload.autoSortPinned !== 'off' && sessions.size > 0) {
+        await notifyExternalChange({ triggerSort: true });
+      }
       return;
     }
-    const expr = `window.__agyTidyTopbar?.applyState?.(${serializeForEval(payload)})`;
+    const nextPayload = triggerSort ? { ...payload, triggerSort: true } : payload;
+    const expr = `window.__agyTidyTopbar?.applyState?.(${serializeForEval(nextPayload)})`;
     for (const entry of sessions.values()) {
       if (!entry.session || entry.session.closed) continue;
       const alive = await entry.session
         .evaluate('Boolean(window.__agyTidyTopbar && window.__agyTidyTopbar.alive)', { timeoutMs: 2000 })
         .catch(() => false);
       if (alive) void entry.session.fireAndForget(expr);
-      else void injectPage(entry);
+      else {
+        await injectPage(entry);
+        if (triggerSort && payload.autoSortPinned !== 'off') {
+          void entry.session.fireAndForget('window.__agyTidyTopbar?.reorderPinned?.()');
+        }
+      }
     }
   }
 
-  async function notifyExternalChange() {
+  async function notifyExternalChange(opts = {}) {
     if (!running || sessions.size === 0) return;
+    const serialized = serializeForEval(opts && typeof opts === 'object' ? opts : {});
     for (const entry of sessions.values()) {
       if (!entry.session || entry.session.closed) continue;
-      void entry.session.fireAndForget('window.__agyTidyTopbar?.refresh?.()');
+      void entry.session.fireAndForget(`window.__agyTidyTopbar?.refresh?.(${serialized})`);
     }
   }
 
   async function scan() {
     if (!running || scanBusy) return;
     const prefs = getPrefs();
-    if (prefs.topbarCapsule === false) {
+    if (!needsCdp(prefs)) {
       lastError = '';
       return;
     }

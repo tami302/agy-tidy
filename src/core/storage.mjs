@@ -56,10 +56,19 @@ export function writeJsonAtomicSync(filePath, value) {
   }
 }
 
+export const AUTO_SORT_MODES = ['off', 'star-first', 'active-first'];
+
+export function normalizeAutoSortPinned(val) {
+  const s = String(val || '').trim().toLowerCase();
+  if (s === 'star-first' || s === 'active-first') return s;
+  return 'off';
+}
+
 export function createPreferencesStore(filePath, { env = process.env, log = () => {} } = {}) {
   const defaultPrefs = () => ({
     locale: detectDefaultLocale(env),
     topbarCapsule: true,
+    autoSortPinned: 'off',
   });
 
   function load() {
@@ -69,6 +78,7 @@ export function createPreferencesStore(filePath, { env = process.env, log = () =
     return {
       locale: raw.locale ? normalizeLocale(raw.locale) : base.locale,
       topbarCapsule: raw.topbarCapsule !== false,
+      autoSortPinned: normalizeAutoSortPinned(raw.autoSortPinned),
     };
   }
 
@@ -86,6 +96,9 @@ export function createPreferencesStore(filePath, { env = process.env, log = () =
       }
       if (typeof patch.topbarCapsule === 'boolean') {
         next.topbarCapsule = patch.topbarCapsule;
+      }
+      if (typeof patch.autoSortPinned === 'string') {
+        next.autoSortPinned = normalizeAutoSortPinned(patch.autoSortPinned);
       }
     }
     try {

@@ -3,6 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+
+const UI_DIR = fileURLToPath(new URL('../src/ui', import.meta.url));
 import {
   computeModePatch,
   createConvBridge,
@@ -329,7 +333,7 @@ test('corrupted history entries are ignored safely and atomic writes leave no .t
 });
 
 test('topbar-injector handles enable/disable lifecycle, stale port fallback, and stop race safely', async () => {
-  const uiDir = path.resolve('src/ui');
+  const uiDir = UI_DIR;
   const mock = createMockConversationServer({});
   const bridge = createConvBridge({
     getEnv: () => ({ ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5387', ANTIGRAVITY_CSRF_TOKEN: 'tok' }),
@@ -619,4 +623,417 @@ test('overridePort enforces <= 65535 and preferences write failure surfaces erro
 
   await runtime.topbar.stop();
   fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('topbar hover gear button sits on the left edge and toggles AGY Tidy aux pane cleanly', () => {
+  const topbarJs = fs.readFileSync(path.join(UI_DIR, 'topbar.js'), 'utf8');
+  const topbarCss = fs.readFileSync(path.join(UI_DIR, 'topbar.css'), 'utf8');
+  assert.match(topbarCss, /\.agyt-settings\{[^}]*width:0/);
+  assert.match(topbarCss, /\.agyt-pill:hover \.agyt-settings/);
+
+  function createFakeEl(tag) {
+    const el = {
+      tagName: tag.toUpperCase(),
+      id: '',
+      className: '',
+      style: {},
+      attrs: new Map(),
+      children: [],
+      listeners: new Map(),
+      parentElement: null,
+      textContent: '',
+      innerHTML: '',
+      title: '',
+      isConnected: false,
+      setAttribute(k, v) { this.attrs.set(k, String(v)); },
+      getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; },
+      removeAttribute(k) { this.attrs.delete(k); },
+      appendChild(child) {
+        child.parentElement = this;
+        child.isConnected = this.isConnected;
+        this.children.push(child);
+        return child;
+      },
+      append(...nodes) { for (const n of nodes) this.appendChild(n); },
+      addEventListener(ev, fn) {
+        if (!this.listeners.has(ev)) this.listeners.set(ev, []);
+        this.listeners.get(ev).push(fn);
+      },
+      removeEventListener() {},
+      contains(target) {
+        if (target === this) return true;
+        return this.children.some((c) => c.contains?.(target));
+      },
+      remove() {
+        this.isConnected = false;
+        if (this.parentElement) {
+          this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+          this.parentElement = null;
+        }
+      },
+      getBoundingClientRect() { return { top: 11, left: 1200, width: 28, height: 28 }; },
+      click() {
+        for (const fn of this.listeners.get('click') || []) fn({ stopPropagation() {}, target: this });
+      },
+    };
+    return el;
+  }
+
+  const dispatched = [];
+  const state = {
+    sidePanel: { conversationPanes: {} },
+    sidePanelV2: { conversationPanes: {} },
+  };
+  const fakeStore = {
+    getState: () => state,
+    dispatch(action) {
+      dispatched.push(action);
+      if (action.type === 'sidePanelV2/setContent') {
+        const cid = action.payload.panelScope.cascadeId;
+        state.sidePanelV2.conversationPanes[cid] = {
+          activeTabId: action.payload.tabId,
+          tabs: [{ id: action.payload.tabId, content: action.payload.content }],
+        };
+      } else if (action.type === 'sidePanel/setSidePanelOpen') {
+        const cid = action.payload.panelScope.cascadeId;
+        state.sidePanel.conversationPanes[cid] = { isPaneOpen: action.payload.isOpen };
+      }
+    },
+  };
+  const fakeExt = {
+    provider: {
+      getState: () => [
+        {
+          sidecarId: 'agy-tidy/panel',
+          baseUrl: 'http://localhost:6559?token=tok123',
+          config: {
+            displayName: 'AGY Tidy',
+            uiConfig: {
+              displayName: 'AGY Tidy',
+              views: [{ path: '/', entrypoint: 1, title: 'AGY Tidy' }],
+            },
+          },
+        },
+      ],
+    },
+    resolveSidecarUrl: (baseUrl, p) => `plugin://agy-tidy--panel-6558${p}?token=tok123`,
+  };
+
+  const convView = createFakeEl('div');
+  convView.setAttribute('data-testid', 'conversation-view');
+  convView.setAttribute('data-cascade-id', CID_1);
+
+  const moreBtn = createFakeEl('button');
+  moreBtn.setAttribute('data-testid', 'titlebar-more-actions');
+
+  const auxBtn = createFakeEl('button');
+  auxBtn.setAttribute('data-testid', 'toggle-aux-sidebar');
+  auxBtn.__reactFiber$test = {
+    memoizedProps: {},
+    return: {
+      memoizedProps: { value: { get: (k) => (k === 'extensibility' ? fakeExt : null) } },
+      return: {
+        memoizedProps: { value: { store: fakeStore } },
+        return: null,
+      },
+    },
+  };
+
+  const head = createFakeEl('head');
+  head.isConnected = true;
+  const body = createFakeEl('body');
+  body.isConnected = true;
+  const docEl = createFakeEl('html');
+  docEl.classList = { contains: () => false };
+
+  const fakeDocument = {
+    head,
+    body,
+    documentElement: docEl,
+    title: 'Test',
+    createElement: createFakeEl,
+    getElementById(id) {
+      return [...head.children, ...body.children].find((c) => c.id === id) || null;
+    },
+    querySelector(sel) {
+      if (sel === '[data-testid="conversation-view"]') return convView;
+      if (sel === '[data-testid="titlebar-more-actions"]') return moreBtn;
+      if (sel === '[data-testid="toggle-aux-sidebar"]') return auxBtn;
+      return null;
+    },
+    querySelectorAll: () => [],
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  const sandbox = {
+    document: fakeDocument,
+    innerWidth: 1440,
+    location: { pathname: `/c/${CID_1}` },
+    performance: { now: () => 0 },
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame: () => {},
+    addEventListener() {},
+    removeEventListener() {},
+    MutationObserver: class { observe() {} disconnect() {} },
+    setTimeout,
+    clearTimeout,
+    URL,
+    Promise,
+  };
+  sandbox.window = sandbox;
+  vm.runInNewContext(topbarJs, sandbox);
+
+  sandbox.__agyTidyTopbar.init({
+    enabled: true,
+    locale: 'zh-CN',
+    messages: getMessages('zh-CN'),
+    css: topbarCss,
+  });
+
+  const root = fakeDocument.getElementById('agy-tidy-topbar');
+  assert.ok(root);
+  const pill = root.children[0];
+  const gearBtn = pill.children[0];
+  assert.equal(gearBtn.className, 'agyt-btn agyt-settings');
+  assert.equal(gearBtn.title, getMessages('zh-CN').tipSettings);
+  assert.match(gearBtn.innerHTML, /<svg /);
+
+  // First click opens side panel with AGY Tidy sidecarView
+  gearBtn.click();
+  assert.equal(dispatched.length, 2);
+  assert.equal(dispatched[0].type, 'sidePanelV2/setContent');
+  assert.equal(dispatched[0].payload.tabId, 'sidecar__agy-tidy/panel__/');
+  assert.equal(dispatched[0].payload.content.sidecarView.url, 'plugin://agy-tidy--panel-6558/?token=tok123');
+  assert.equal(dispatched[1].type, 'sidePanel/setSidePanelOpen');
+  assert.equal(dispatched[1].payload.isOpen, true);
+
+  // Second click toggles closed when AGY Tidy is already active & open
+  gearBtn.click();
+  assert.equal(dispatched.length, 3);
+  assert.equal(dispatched[2].type, 'sidePanel/setSidePanelOpen');
+  assert.equal(dispatched[2].payload.isOpen, false);
+
+  // When pane is open on another tab, clicking switches back to AGY Tidy
+  state.sidePanel.conversationPanes[CID_1] = { isPaneOpen: true };
+  state.sidePanelV2.conversationPanes[CID_1] = { activeTabId: 'file__other', tabs: [] };
+  gearBtn.click();
+  assert.equal(dispatched.length, 5);
+  assert.equal(dispatched[3].type, 'sidePanelV2/setContent');
+  assert.equal(dispatched[4].type, 'sidePanel/setSidePanelOpen');
+  assert.equal(dispatched[4].payload.isOpen, true);
+
+  // Graceful fallback when host Fiber handles are absent
+  delete auxBtn.__reactFiber$test;
+  gearBtn.click();
+  const toastEl = root.children[2];
+  assert.equal(toastEl.getAttribute('data-show'), '1');
+  assert.equal(toastEl.getAttribute('data-warn'), '1');
+
+  sandbox.__agyTidyTopbar.destroy();
+});
+
+test('autoSortPinned preference persists, normalizes invalid values, and keeps headless CDP alive when capsule is hidden', async () => {
+  const tmp = makeTmpDir();
+  const prefFile = path.join(tmp, 'prefs.json');
+  const s1 = createPreferencesStore(prefFile, { env: { AGY_TIDY_LANG: 'zh-CN' } });
+  assert.equal(s1.get().autoSortPinned, 'off');
+
+  s1.update({ autoSortPinned: 'star-first' });
+  assert.equal(s1.get().autoSortPinned, 'star-first');
+  s1.update({ autoSortPinned: 'bogus-mode' });
+  assert.equal(s1.get().autoSortPinned, 'off');
+  s1.update({ autoSortPinned: 'active-first', topbarCapsule: false });
+
+  const s2 = createPreferencesStore(prefFile, { env: { AGY_TIDY_LANG: 'en' } });
+  assert.equal(s2.get().autoSortPinned, 'active-first');
+  assert.equal(s2.get().topbarCapsule, false);
+
+  // Verify topbar-injector stays attached in headless mode when topbarCapsule=false and autoSortPinned!=off
+  const uiDir = UI_DIR;
+  const mock = createMockConversationServer({});
+  const bridge = createConvBridge({
+    getEnv: () => ({ ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5387', ANTIGRAVITY_CSRF_TOKEN: 'tok' }),
+    fetch: mock.mockFetch,
+  });
+  let prefsState = { locale: 'zh-CN', topbarCapsule: false, autoSortPinned: 'star-first' };
+  const sentExprs = [];
+  let closed = false;
+  const inj = createTopbarInjector({
+    uiDir,
+    convBridge: bridge,
+    getPrefs: () => prefsState,
+    discoverPortFn: () => 13178,
+    listPagesFn: async () => [
+      { id: 'p1', type: 'page', url: 'https://127.0.0.1:9000/', title: 'Antigravity', webSocketDebuggerUrl: 'ws://127.0.0.1:13178/1' },
+    ],
+    connectSessionFn: async () => ({
+      closed: false,
+      onClose: null,
+      send: async () => ({}),
+      on: () => {},
+      evaluate: async () => true,
+      fireAndForget: async (expr) => { sentExprs.push(String(expr)); },
+      close() { this.closed = true; closed = true; },
+    }),
+  });
+  await inj.start();
+  assert.equal(inj.getHealth().state, 'disabled');
+  assert.equal(inj.getHealth().cdpConnected, true);
+  assert.equal(inj.getHealth().attachedPages, 1);
+
+  await inj.notifyExternalChange({ triggerSort: true, mutatedStatus: { cid: CID_1, pinned: true, title: '★ Test' }, promoted: true });
+  assert.ok(sentExprs.some((e) => e.includes('refresh') && e.includes('triggerSort')));
+
+  // Turning both off detaches cleanly
+  prefsState = { locale: 'zh-CN', topbarCapsule: false, autoSortPinned: 'off' };
+  await inj.broadcastState();
+  assert.equal(inj.getHealth().cdpConnected, false);
+  assert.equal(closed, true);
+
+  await inj.stop();
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('topbar reorderPinned groups ★/▸ in both modes, promotes mutated item, switches sort to custom, and works headlessly', () => {
+  const topbarJs = fs.readFileSync(path.join(UI_DIR, 'topbar.js'), 'utf8');
+  const topbarCss = fs.readFileSync(path.join(UI_DIR, 'topbar.css'), 'utf8');
+
+  const CID_STAR_1 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1';
+  const CID_STAR_2 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2';
+  const CID_ACT_1 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1';
+  const CID_ACT_2 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2';
+  const CID_OTHER = 'cccccccc-cccc-4ccc-8ccc-ccccccccccc1';
+  const CID_ARCHIVED = 'dddddddd-dddd-4ddd-8ddd-ddddddddddd1';
+
+  let persistedOrder = [CID_ACT_1, CID_STAR_1, CID_OTHER, CID_ACT_2, CID_STAR_2, CID_ARCHIVED];
+  let persistedSort = 'last_updated';
+  let orderWrites = 0;
+  let sortWrites = 0;
+
+  const setPinnedOrder = (updater) => {
+    const next = typeof updater === 'function' ? updater(persistedOrder) : updater;
+    if (!Object.is(next, persistedOrder)) {
+      persistedOrder = next;
+      orderWrites++;
+    }
+  };
+  const setPinnedSortMode = (updater) => {
+    const next = typeof updater === 'function' ? updater(persistedSort) : updater;
+    if (!Object.is(next, persistedSort)) {
+      persistedSort = next;
+      sortWrites++;
+    }
+  };
+
+  const summaries = {
+    [CID_ACT_1]: { annotations: { title: '▸ Task 1', pinned: true, archived: false }, lastModifiedTime: { seconds: 300 } },
+    [CID_STAR_1]: { annotations: { title: '★ Spec 1', pinned: true, archived: false }, lastModifiedTime: { seconds: 200 } },
+    [CID_OTHER]: { annotations: { title: 'Native Pin', pinned: true, archived: false }, lastModifiedTime: { seconds: 150 } },
+    [CID_ACT_2]: { annotations: { title: '▸ Task 2', pinned: true, archived: false }, lastModifiedTime: { seconds: 100 } },
+    [CID_STAR_2]: { annotations: { title: '//Locked 2', pinned: true, archived: false }, lastModifiedTime: { seconds: 50 } },
+    [CID_ARCHIVED]: { annotations: { title: '★ Archived Pin', pinned: true, archived: true }, lastModifiedTime: { seconds: 400 } },
+  };
+
+  const fakeStore = {
+    getState: () => ({ trajectorySummaries: { summaries, hasLoadedInitialSummaries: true } }),
+    dispatch: () => {},
+  };
+
+  const sidebarListEl = {
+    __reactFiber$test: {
+      memoizedState: {
+        memoizedState: [setPinnedOrder, [true, 'pinned_conversations_order', {}, {}, {}, {}]],
+        next: {
+          memoizedState: [setPinnedSortMode, [true, 'pinned_conversations_sort', {}, {}, {}, {}]],
+          next: null,
+        },
+      },
+      return: {
+        memoizedProps: { value: { store: fakeStore } },
+        return: null,
+      },
+    },
+  };
+
+  const bodyChildren = [];
+  const fakeDocument = {
+    head: { children: [], appendChild() {} },
+    body: {
+      isConnected: true,
+      children: bodyChildren,
+      appendChild(c) { bodyChildren.push(c); return c; },
+    },
+    documentElement: { classList: { contains: () => false } },
+    title: 'Test',
+    createElement: (tag) => ({ tagName: tag, style: {}, setAttribute() {}, removeAttribute() {}, append() {}, appendChild() {}, addEventListener() {}, remove() {} }),
+    getElementById: () => null,
+    querySelector: (sel) => (sel === '[data-testid="conversation-list-sidebar"]' ? sidebarListEl : null),
+    querySelectorAll: () => [],
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  const sandbox = {
+    document: fakeDocument,
+    innerWidth: 1440,
+    location: { pathname: '/' },
+    performance: { now: () => 0 },
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame: () => {},
+    addEventListener() {},
+    removeEventListener() {},
+    MutationObserver: class { observe() {} disconnect() {} },
+    setTimeout,
+    clearTimeout,
+    URL,
+    Promise,
+  };
+  sandbox.window = sandbox;
+  vm.runInNewContext(topbarJs, sandbox);
+
+  // Headless mode: showCapsule=false, autoSortPinned='star-first', triggerSort=true
+  sandbox.__agyTidyTopbar.init({
+    enabled: true,
+    showCapsule: false,
+    autoSortPinned: 'star-first',
+    triggerSort: true,
+    locale: 'zh-CN',
+    messages: getMessages('zh-CN'),
+    css: topbarCss,
+  });
+
+  // Capsule DOM must NOT be mounted in headless mode
+  assert.equal(bodyChildren.length, 0);
+  // Sort mode switched from last_updated -> custom
+  assert.equal(persistedSort, 'custom');
+  assert.equal(sortWrites, 1);
+  // ★ & // first (preserving relative order), then ▸, then other; archived excluded
+  assert.deepEqual([...persistedOrder], [CID_STAR_1, CID_STAR_2, CID_ACT_1, CID_ACT_2, CID_OTHER]);
+  assert.equal(orderWrites, 1);
+
+  // Re-running with no changes is a strict no-op
+  sandbox.__agyTidyTopbar.reorderPinned();
+  assert.equal(orderWrites, 1);
+  assert.equal(sortWrites, 1);
+
+  // Promoting CID_ACT_2 -> ★ places it at the top of the ★ group even before Redux summaries update
+  sandbox.__agyTidyTopbar.refresh({
+    triggerSort: true,
+    promoted: true,
+    mutatedStatus: { cid: CID_ACT_2, title: '★ Task 2', pinned: true, archived: false, mode: 'star' },
+  });
+  assert.deepEqual([...persistedOrder], [CID_ACT_2, CID_STAR_1, CID_STAR_2, CID_ACT_1, CID_OTHER]);
+
+  // Switching to active-first puts ▸ above ★ (keeping summaries state updated)
+  summaries[CID_ACT_2].annotations.title = '★ Task 2';
+  sandbox.__agyTidyTopbar.applyState({
+    enabled: true,
+    showCapsule: false,
+    autoSortPinned: 'active-first',
+    triggerSort: true,
+  });
+  assert.deepEqual([...persistedOrder], [CID_ACT_1, CID_ACT_2, CID_STAR_1, CID_STAR_2, CID_OTHER]);
+
+  sandbox.__agyTidyTopbar.destroy();
 });
