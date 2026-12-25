@@ -16,7 +16,7 @@ import {
   MAX_HISTORY,
   stripAllPrefixes,
 } from '../src/core/conv-bridge.mjs';
-import { getMessages, normalizeLocale } from '../src/core/i18n.mjs';
+import { getMessages, MESSAGES, normalizeLocale } from '../src/core/i18n.mjs';
 import { createPreferencesStore, writeJsonAtomicSync } from '../src/core/storage.mjs';
 import {
   CdpSession,
@@ -76,7 +76,7 @@ test('prefix parsing recognizes ★, //, ▸ and preserves user tags like [Auto]
   assert.equal(isPermanentTitle('▸ Active Work'), false);
   assert.equal(stripAllPrefixes('★ ▸ // Clean Title'), 'Clean Title');
   assert.equal(stripAllPrefixes('★ [Auto] CI Pipeline'), '[Auto] CI Pipeline');
-  assert.equal(stripAllPrefixes('▸ [自动] 日报同步'), '[自动] 日报同步');
+  assert.equal(stripAllPrefixes('▸ [Weekly] Sync Notes'), '[Weekly] Sync Notes');
 });
 
 test('deriveStatus & computeModePatch enforce permanent shield and toggle behavior', () => {
@@ -1036,4 +1036,539 @@ test('topbar reorderPinned groups ★/▸ in both modes, promotes mutated item, 
   assert.deepEqual([...persistedOrder], [CID_ACT_1, CID_ACT_2, CID_STAR_1, CID_STAR_2, CID_OTHER]);
 
   sandbox.__agyTidyTopbar.destroy();
+});
+
+test('H1/M1/M2/L1/L2: permanent demotion & unarchive are undoable, unpinned ★ consistent, prefix-only titles clean, list deduped', async () => {
+  const tmp = makeTmpDir();
+  const CID_3 = '33333333-3333-4333-8333-333333333333';
+  const mock = createMockConversationServer({
+    [CID_1]: { id: CID_1, annotations: { title: '//Locked Spec', pinned: true, archived: false } },
+    [CID_2]: { id: CID_2, annotations: { title: '★ Unpinned Star', pinned: false, archived: false } },
+    [CID_3]: { id: CID_3, annotations: { title: 'Old Archived', pinned: false, archived: true } },
+  });
+  const env = { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5387', ANTIGRAVITY_CSRF_TOKEN: 'tok' };
+  const bridge = createConvBridge({ getEnv: () => env, getLocale: () => 'zh-CN', fetch: mock.mockFetch, historyPath: path.join(tmp, 'h.json') });
+
+  // M1: ★ without pinned=true reports mode='normal' (not falsely highlighted as pinned star)
+  const stUnpinned = deriveStatus(mock.store.get(CID_2));
+  assert.equal(stUnpinned.mode, 'normal');
+  assert.equal(stUnpinned.perm, true);
+
+  // M2: prefix-only titles strip cleanly instead of sticking or stacking
+  assert.equal(computeModePatch({ id: CID_1, annotations: { title: '★', pinned: true } }, 'normal', 'en').patch.title, '');
+  assert.equal(computeModePatch({ id: CID_1, annotations: { title: '▸', pinned: false } }, 'star', 'en').patch.title, '★ Untitled conversation');
+
+  // H1: demoting //Locked -> active IS recorded and undoable
+  const demote = await bridge.handleRpc('set-mode', { cid: CID_1, mode: 'active' });
+  assert.equal(demote.ok, true);
+  assert.ok(demote.entryId);
+  const undoDemote = await bridge.handleRpc('undo', { entryId: demote.entryId });
+  assert.equal(undoDemote.ok, true);
+  assert.equal(undoDemote.status.title, '//Locked Spec');
+  assert.equal(undoDemote.status.slashLocked, true);
+
+  // L2 + H1: restoring archived -> normal uses labelRestore and wasArchived=true
+  const restore = await bridge.handleRpc('set-mode', { cid: CID_3, mode: 'normal' });
+  assert.equal(restore.ok, true);
+  assert.equal(restore.wasArchived, true);
+  assert.ok(restore.entryId);
+  assert.equal(restore.history[0].label, getMessages('zh-CN').labelRestore);
+
+  // L1: listConversations deduplicates shifting pages
+  let pageCall = 0;
+  const dedupeBridge = createConvBridge({
+    getEnv: () => env,
+    fetch: async () => {
+      pageCall++;
+      if (pageCall === 1) {
+        return new Response(JSON.stringify({ conversations: [{ id: CID_1, annotations: { title: 'A' } }], nextPageToken: 'p2' }));
+      }
+      return new Response(JSON.stringify({ conversations: [{ id: CID_1, annotations: { title: 'A' } }, { id: CID_2, annotations: { title: 'B' } }], nextPageToken: '' }));
+    },
+  });
+  const listed = await dedupeBridge.handleRpc('list-conversations');
+  assert.equal(listed.ok, true);
+  assert.equal(listed.conversations.length, 2);
+
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('H2: per-cid serialization prevents concurrent set-mode and double-undo races', async () => {
+  const tmp = makeTmpDir();
+  const base = createMockConversationServer({
+    [CID_1]: { id: CID_1, annotations: { title: '▸ Race Chat', pinned: true, archived: false } },
+  });
+  const delayedFetch = async (url, init) => {
+    await new Promise((r) => setTimeout(r, 15));
+    return base.mockFetch(url, init);
+  };
+  const bridge = createConvBridge({
+    getEnv: () => ({ ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5387', ANTIGRAVITY_CSRF_TOKEN: 'tok' }),
+    fetch: delayedFetch,
+    historyPath: path.join(tmp, 'h.json'),
+  });
+
+  const [r1, r2] = await Promise.all([
+    bridge.handleRpc('set-mode', { cid: CID_1, mode: 'normal' }),
+    bridge.handleRpc('set-mode', { cid: CID_1, mode: 'archive' }),
+  ]);
+  assert.equal(r1.ok, true);
+  assert.equal(r2.ok, true);
+  const hist = (await bridge.handleRpc('get-history')).history;
+  assert.equal(hist.length, 2);
+  // Serialized: second entry's prev matches first entry's next!
+  assert.equal(hist[0].prev.pinned, false);
+  assert.equal(hist[1].prev.pinned, true);
+
+  // Concurrent undo on same entry: only one succeeds, second gets already_undone
+  const [u1, u2] = await Promise.all([
+    bridge.handleRpc('undo', { entryId: hist[0].id }),
+    bridge.handleRpc('undo', { entryId: hist[0].id }),
+  ]);
+  assert.equal([u1.ok, u2.ok].filter(Boolean).length, 1);
+  assert.equal([u1.conflict, u2.conflict].includes('already_undone'), true);
+
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('Features 2, 3, 5: running flag, inline rename preserving prefix, and batch tidy with atomic compound undo', async () => {
+  const tmp = makeTmpDir();
+  const CID_3 = '33333333-3333-4333-8333-333333333333';
+  const mock = createMockConversationServer({
+    [CID_1]: { id: CID_1, annotations: { title: '★ Keep Forever', pinned: true, archived: false }, state: { runState: 'RUN_STATE_IDLE' } },
+    [CID_2]: { id: CID_2, annotations: { title: '▸ Active Work', pinned: true, archived: false }, state: { runState: 'RUN_STATE_RUNNING' } },
+    [CID_3]: { id: CID_3, annotations: { title: 'One-off Question', pinned: false, archived: false }, state: { runState: 'RUN_STATE_IDLE' } },
+  });
+  const env = { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5387', ANTIGRAVITY_CSRF_TOKEN: 'tok' };
+  const bridge = createConvBridge({ getEnv: () => env, getLocale: () => 'en', fetch: mock.mockFetch, historyPath: path.join(tmp, 'h.json') });
+
+  // Feature 2: deriveStatus exposes isRunning
+  assert.equal(deriveStatus(mock.store.get(CID_2)).isRunning, true);
+  assert.equal(deriveStatus(mock.store.get(CID_1)).isRunning, false);
+
+  // Feature 5: rename preserves ★ and ▸ prefixes and is undoable
+  const ren = await bridge.handleRpc('rename', { cid: CID_1, title: 'New Spec Name' });
+  assert.equal(ren.ok, true);
+  assert.equal(ren.status.title, '★ New Spec Name');
+  assert.ok(ren.entryId);
+  const undoRen = await bridge.handleRpc('undo', { entryId: ren.entryId });
+  assert.equal(undoRen.ok, true);
+  assert.equal(undoRen.status.title, '★ Keep Forever');
+
+  // Feature 3: batch archive skips ★ permanent, archives CID_2 & CID_3 as ONE atomic undo entry
+  const batchRes = await bridge.handleRpc('batch-set-mode', { cids: [CID_1, CID_2, CID_3], mode: 'archive' });
+  assert.equal(batchRes.ok, true);
+  assert.equal(batchRes.count, 2);
+  assert.equal(batchRes.skippedPermanent, 1);
+  assert.ok(batchRes.entryId);
+  assert.equal(mock.store.get(CID_1).annotations.archived, false);
+  assert.equal(mock.store.get(CID_2).annotations.archived, true);
+  assert.equal(mock.store.get(CID_3).annotations.archived, true);
+
+  // Single undo restores BOTH CID_2 and CID_3 atomically
+  const undoBatch = await bridge.handleRpc('undo', { entryId: batchRes.entryId });
+  assert.equal(undoBatch.ok, true);
+  assert.equal(undoBatch.isBatch, true);
+  assert.equal(undoBatch.restoredCount, 2);
+  assert.equal(mock.store.get(CID_2).annotations.title, '▸ Active Work');
+  assert.equal(mock.store.get(CID_2).annotations.pinned, true);
+  assert.equal(mock.store.get(CID_3).annotations.archived, false);
+
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('H4/M7/M8/L6/L7/L8: strict CDP port & target filter, scan coalescing, waiting-page, script error logging, multi-window sync, HTTP 413/HEAD/Host, log tail', async () => {
+  const tmp = makeTmpDir();
+  const validPortFile = path.join(tmp, 'DevToolsActivePort');
+  fs.writeFileSync(validPortFile, '13178\n/devtools/browser/x\n', 'utf8');
+
+  // L6: strict port parsing rejects garbage and invalid explicit overridePort does not fall through
+  assert.equal(discoverActivePort({ customPortFile: path.join(tmp, 'missing'), env: { AGY_CDP_PORT: '9222evil' } }), null);
+  assert.equal(discoverActivePort({ overridePort: 70000, customPortFile: validPortFile, env: {} }), null);
+
+  // M8: isEligibleTarget accepts /c/<guid> chat title & https://localhost, rejects unrelated http://localhost/blog
+  const baseWs = 'ws://127.0.0.1:13178/devtools/page/1';
+  assert.equal(isEligibleTarget({ type: 'page', url: `https://127.0.0.1:9000/c/${CID_1}`, title: '★ Custom Chat Title', webSocketDebuggerUrl: baseWs }), true);
+  assert.equal(isEligibleTarget({ type: 'page', url: 'https://localhost:9000/', title: 'localhost:9000', webSocketDebuggerUrl: baseWs }), true);
+  assert.equal(isEligibleTarget({ type: 'page', url: 'http://localhost:3000/blog', title: 'Antigravity Physics Notes', webSocketDebuggerUrl: baseWs }), false);
+
+  // H4 + L7 + M8: scan coalescing + waiting-page + inject error logging
+  const mock = createMockConversationServer({
+    [CID_1]: { id: CID_1, annotations: { title: '▸ Task', pinned: true, archived: false } },
+  });
+  const bridge = createConvBridge({
+    getEnv: () => ({ ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5387', ANTIGRAVITY_CSRF_TOKEN: 'tok' }),
+    fetch: mock.mockFetch,
+  });
+
+  // waiting-page when port responds with 0 eligible pages
+  const waitInj = createTopbarInjector({
+    uiDir: UI_DIR,
+    convBridge: bridge,
+    getPrefs: () => ({ locale: 'en', topbarCapsule: true, autoSortPinned: 'off' }),
+    discoverPortFn: () => 13178,
+    listPagesFn: async () => [],
+  });
+  await waitInj.start();
+  assert.equal(waitInj.getHealth().state, 'waiting-page');
+  await waitInj.stop();
+
+  // scan coalescing during broadcastState({ triggerSort: true })
+  let releasePages;
+  const gate = new Promise((r) => { releasePages = r; });
+  let prefs = { locale: 'en', topbarCapsule: true, autoSortPinned: 'off' };
+  const evals = [];
+  const raceInj = createTopbarInjector({
+    uiDir: UI_DIR,
+    convBridge: bridge,
+    getPrefs: () => prefs,
+    discoverPortFn: () => 13178,
+    listPagesFn: async () => {
+      await gate;
+      return [{ id: 'p1', type: 'page', url: 'https://127.0.0.1:9000/', title: 'Antigravity', webSocketDebuggerUrl: baseWs }];
+    },
+    connectSessionFn: async () => ({
+      closed: false, onClose: null, send: async () => ({}), on: () => {},
+      evaluate: async (expr) => { evals.push(String(expr)); return true; },
+      fireAndForget: async () => {},
+      close() { this.closed = true; },
+    }),
+  });
+  const pStart = raceInj.start();
+  await new Promise((r) => setTimeout(r, 10));
+  prefs = { locale: 'en', topbarCapsule: true, autoSortPinned: 'star-first' };
+  const pBcast = raceInj.broadcastState({ triggerSort: true });
+  releasePages();
+  const [bcastRes] = await Promise.all([pBcast, pStart]);
+  assert.equal(raceInj.getHealth().state, 'connected');
+  assert.equal(bcastRes.sorted, true);
+  assert.equal(evals.some((e) => e.includes('reorderPinned')), true);
+  await raceInj.stop();
+
+  // M8: injectPage logs and flags script init failure instead of reporting green connected
+  const errLogs = [];
+  const errInj = createTopbarInjector({
+    uiDir: UI_DIR,
+    convBridge: bridge,
+    getPrefs: () => ({ locale: 'en', topbarCapsule: true, autoSortPinned: 'off' }),
+    log: (m) => errLogs.push(m),
+    discoverPortFn: () => 13178,
+    listPagesFn: async () => [{ id: 'p1', type: 'page', url: 'https://127.0.0.1:9000/', title: 'Antigravity', webSocketDebuggerUrl: baseWs }],
+    connectSessionFn: async () => ({
+      closed: false, onClose: null, send: async () => ({}), on: () => {},
+      evaluate: async (expr) => (expr.includes('getComputedStyle') ? { sans: '', mono: '' } : { ok: false, error: 'SimulatedInitCrash' }),
+      fireAndForget: async () => {},
+      close() { this.closed = true; },
+    }),
+  });
+  await errInj.start();
+  assert.equal(errInj.getHealth().state, 'error');
+  assert.equal(errLogs.some((l) => l.includes('SimulatedInitCrash')), true);
+  await errInj.stop();
+
+  // L8: HTTP 413 payload_too_large, HEAD /, and log tail retention (>256KB)
+  const logPath = path.join(tmp, 'agy-tidy.log');
+  fs.writeFileSync(logPath, 'old-line\n'.repeat(35000), 'utf8'); // >300KB
+  const runtime = createAgyTidyRuntime({ dataDir: tmp, getEnv: () => ({}), portFile: path.join(tmp, 'missing') });
+  runtime.log('latest-diagnostic-line');
+  const logSizeAfter = fs.statSync(logPath).size;
+  assert.ok(logSizeAfter > 50000 && logSizeAfter < 80000);
+
+  const server = runtime.createStandaloneServer();
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  try {
+    const headRes = await fetch(`http://127.0.0.1:${port}/`, { method: 'HEAD' });
+    assert.equal(headRes.status, 200);
+    const bigRes = await fetch(`http://127.0.0.1:${port}/api/preferences`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pad: 'x'.repeat(40000) }),
+    });
+    assert.equal(bigRes.status, 413);
+    const bigData = await bigRes.json();
+    assert.equal(bigData.error, 'payload_too_large');
+  } finally {
+    await runtime.topbar.stop();
+    await new Promise((r) => server.close(r));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Feature 1 & topbar hardening: focusConversation clicks sidebar row, ISO timestamps sort properly, destroy->init keeps RPC alive, MO throttled', async () => {
+  const topbarJs = fs.readFileSync(path.join(UI_DIR, 'topbar.js'), 'utf8');
+  const topbarCss = fs.readFileSync(path.join(UI_DIR, 'topbar.css'), 'utf8');
+  const CID_3 = '33333333-3333-4333-8333-333333333333';
+  let clickedTarget = '';
+  let qsCalls = 0;
+  let moCb = null;
+  let pinnedOrder = [];
+
+  const makeEl = (tag) => ({
+    tagName: tag.toUpperCase(), id: '', className: '', style: {}, textContent: '', innerHTML: '', title: '',
+    attrs: new Map(), children: [], listeners: new Map(), parentElement: null, isConnected: false,
+    setAttribute(k, v) { this.attrs.set(k, String(v)); },
+    getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; },
+    removeAttribute(k) { this.attrs.delete(k); },
+    appendChild(c) { c.parentElement = this; c.isConnected = this.isConnected; this.children.push(c); return c; },
+    append(...ns) { for (const n of ns) this.appendChild(n); },
+    addEventListener(ev, fn) { if (!this.listeners.has(ev)) this.listeners.set(ev, []); this.listeners.get(ev).push(fn); },
+    removeEventListener() {},
+    contains(t) { return t === this || this.children.some((c) => c.contains?.(t)); },
+    remove() { this.isConnected = false; },
+    getBoundingClientRect() { return { top: 10, left: 1000, width: 28, height: 28 }; },
+    click() { if (this.getAttribute('data-cascade-id')) clickedTarget = this.getAttribute('data-cascade-id'); },
+  });
+
+  const head = makeEl('head'); head.isConnected = true;
+  const body = makeEl('body'); body.isConnected = true;
+  const docEl = makeEl('html'); docEl.classList = { contains: () => false };
+  const rootApp = makeEl('div'); rootApp.id = 'root';
+  const convView = makeEl('div'); convView.setAttribute('data-cascade-id', CID_1);
+  const moreBtn = makeEl('button');
+  const targetRow = makeEl('div'); targetRow.setAttribute('data-cascade-id', CID_2);
+
+  const fakeStore = {
+    getState: () => ({
+      trajectorySummaries: {
+        summaries: {
+          [CID_2]: { annotations: { title: '★ Older', pinned: true, archived: false }, lastModifiedTime: '2026-12-01T00:00:00Z' },
+          [CID_3]: { annotations: { title: '★ Newer', pinned: true, archived: false }, lastModifiedTime: '2026-12-25T00:00:00Z' },
+        },
+      },
+    }),
+    dispatch: () => {},
+  };
+  const sidebarEl = makeEl('div');
+  sidebarEl.__reactFiber$t = {
+    memoizedState: { memoizedState: [(u) => { pinnedOrder = typeof u === 'function' ? u(pinnedOrder) : u; }, [true, 'pinned_conversations_order']], next: null },
+    return: { memoizedProps: { value: { store: fakeStore } }, return: null },
+  };
+  const fakeDoc = {
+    head, body, documentElement: docEl, title: 'Test', createElement: makeEl,
+    getElementById: (id) => (id === 'root' ? rootApp : [...head.children, ...body.children].find((c) => c.id === id) || null),
+    querySelector(sel) {
+      qsCalls++;
+      if (sel === '[data-testid="conversation-view"]') return convView;
+      if (sel === '[data-testid="titlebar-more-actions"]') return moreBtn;
+      if (sel === '[data-testid="conversation-list-sidebar"]') return sidebarEl;
+      return null;
+    },
+    querySelectorAll: (sel) => (sel === '[data-testid="conversation-row-sidebar"]' ? [targetRow] : []),
+    addEventListener() {}, removeEventListener() {},
+  };
+  const sandbox = {
+    document: fakeDoc, innerWidth: 1280, location: { pathname: `/c/${CID_1}` },
+    performance: { now: () => 0 }, requestAnimationFrame: () => 0, cancelAnimationFrame: () => {},
+    addEventListener() {}, removeEventListener() {},
+    MutationObserver: class { constructor(cb) { this.cb = cb; } observe(t) { if (t === rootApp) moCb = this.cb; } disconnect() {} },
+    setTimeout, clearTimeout, URL, Promise, Date, Number, String, Array, Map, Set, Math, Boolean, JSON,
+  };
+  sandbox.window = sandbox;
+  vm.runInNewContext(topbarJs, sandbox);
+  sandbox.__agyTidyTopbar.init({ enabled: true, showCapsule: true, autoSortPinned: 'star-first', locale: 'en', messages: getMessages('en'), css: topbarCss });
+
+  // Feature 1: focusConversation clicks matching sidebar row
+  const focusRes = await sandbox.__agyTidyTopbar.focusConversation(CID_2);
+  assert.equal(focusRes.ok, true);
+  assert.equal(focusRes.via, 'sidebar-click');
+  assert.equal(clickedTarget, CID_2);
+
+  // L5: ISO timestamp sorts newer CID_3 before older CID_2
+  sandbox.__agyTidyTopbar.reorderPinned();
+  assert.deepEqual([...pinnedOrder], [CID_3, CID_2]);
+
+  // M3: wait for initial 60ms sync to settle, then 100 rapid MO mutations coalesce to <= 3 querySelector calls (down from 300-500!)
+  await new Promise((r) => setTimeout(r, 80));
+  const q0 = qsCalls;
+  for (let i = 0; i < 100; i++) moCb([]);
+  await new Promise((r) => setTimeout(r, 90));
+  assert.ok(qsCalls - q0 <= 3, `Expected throttled querySelector <= 3, got ${qsCalls - q0}`);
+
+  // L5: destroy() followed by init() restores __agyTidyConvResolve
+  sandbox.__agyTidyTopbar.destroy();
+  assert.equal(sandbox.__agyTidyConvResolve, undefined);
+  sandbox.__agyTidyTopbar.init({ enabled: true, showCapsule: true, locale: 'en', messages: getMessages('en'), css: topbarCss });
+  assert.equal(typeof sandbox.__agyTidyConvResolve, 'function');
+  sandbox.__agyTidyTopbar.destroy();
+});
+
+test('Panel UI hardening & Features 1-5: exact theme tokens, stale-poll guard, archived search passthrough, running guard, batch & rename UI, surrogate-safe undo, copy failure feedback', async () => {
+  const html = fs.readFileSync(path.join(UI_DIR, 'panel.html'), 'utf8');
+  const panelJs = fs.readFileSync(path.join(UI_DIR, 'panel.js'), 'utf8');
+  const byId = new Map();
+  function makeEl(tag, id = '') {
+    const attrs = new Map();
+    const listeners = new Map();
+    const el = {
+      tagName: tag.toUpperCase(), id, className: '', hidden: false, disabled: false, checked: false,
+      title: '', value: '', placeholder: '', _text: '', children: [],
+      style: { _p: new Map(), setProperty(k, v) { this._p.set(k, v); }, getPropertyValue(k) { return this._p.get(k) || ''; } },
+      get textContent() { return this._text; },
+      set textContent(v) { this._text = String(v ?? ''); if (this._text === '') this.children = []; },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      appendChild(c) { this.children.push(c); return c; },
+      append(...ns) { for (const n of ns) this.children.push(n); },
+      addEventListener(ev, fn) { if (!listeners.has(ev)) listeners.set(ev, []); listeners.get(ev).push(fn); },
+      dispatch(ev, o = {}) { for (const fn of listeners.get(ev) || []) fn({ target: this, stopPropagation() {}, preventDefault() {}, ...o }); },
+      focus() {}, select() {}, remove() {},
+    };
+    if (id) byId.set(id, el);
+    return el;
+  }
+  for (const m of html.matchAll(/<([a-z0-9]+)[^>]*\bid="([^"]+)"/gi)) makeEl(m[1], m[2]);
+  const docEl = makeEl('html');
+  docEl.className = 'dark-theme highlight-active';
+  const body = makeEl('body');
+  const intervals = [];
+
+  let slowConvResolve = null;
+  let convCalls = 0;
+  let focusedCid = '';
+  let renamedPayload = null;
+  let batchPayload = null;
+  const emojiTitle = '12345678901234567🚀End';
+  const baseState = {
+    ok: true, version: '0.2.0', apiConfigured: true,
+    preferences: { locale: 'zh-CN', topbarCapsule: true, autoSortPinned: 'off' },
+    messages: getMessages('zh-CN'),
+    capsule: { state: 'connected', enabled: true, cdpConnected: true, attachedPages: 1 },
+    hostFonts: { sans: '', mono: '' },
+  };
+  const initialConvs = [
+    { cid: CID_1, title: emojiTitle, pinned: true, archived: false, perm: false, mode: 'active', isRunning: true, updateTime: '2026-12-20T10:00:00Z' },
+    { cid: CID_2, title: 'Archived Secret', pinned: false, archived: true, perm: false, mode: 'archived', isRunning: false, updateTime: '2026-12-19T10:00:00Z' },
+  ];
+  const hist = [
+    { id: 'h1', at: Date.now(), cid: CID_2, action: 'archive', label: '归档', prev: { title: 'Archived Secret', pinned: false, archived: false }, next: { title: 'Archived Secret', pinned: false, archived: true }, undone: false },
+  ];
+
+  const sandbox = {
+    document: { documentElement: docEl, body, hidden: false, getElementById: (id) => byId.get(id) || null, createElement: (t) => makeEl(t), execCommand: () => false },
+    navigator: { clipboard: { writeText: async () => { throw new Error('denied'); } } },
+    fetch: async (url, init = {}) => {
+      if (url === '/api/state') return new Response(JSON.stringify(baseState));
+      if (url === '/api/history') return new Response(JSON.stringify({ ok: true, history: hist }));
+      if (url === '/api/conversations') {
+        convCalls++;
+        if (convCalls === 2) await new Promise((r) => { slowConvResolve = r; });
+        return new Response(JSON.stringify({ ok: true, conversations: initialConvs }));
+      }
+      if (url === '/api/focus') {
+        focusedCid = JSON.parse(init.body).cid;
+        return new Response(JSON.stringify({ ok: true, via: 'sidebar-click' }));
+      }
+      if (url === '/api/rename') {
+        renamedPayload = JSON.parse(init.body);
+        return new Response(JSON.stringify({
+          ok: true, entryId: 'h3',
+          status: { ...initialConvs[0], title: `▸ ${renamedPayload.title}` },
+          history: hist,
+        }));
+      }
+      if (url === '/api/batch-set-mode') {
+        batchPayload = JSON.parse(init.body);
+        return new Response(JSON.stringify({
+          ok: true, count: batchPayload.cids.length, skippedPermanent: 0, entryId: 'h4',
+          statuses: [{ ...initialConvs[0], pinned: false, archived: false, mode: 'normal' }],
+          history: hist,
+        }));
+      }
+      if (url === '/api/set-mode') {
+        return new Response(JSON.stringify({
+          ok: true, toggledOff: false, entryId: 'h2', historyPersistError: true,
+          status: { ...initialConvs[0], pinned: false, mode: 'normal' },
+          history: [{ id: 'h2', at: Date.now(), cid: CID_1, action: 'normal', label: '收工', prev: { title: emojiTitle, pinned: true, archived: false }, next: { title: emojiTitle, pinned: false, archived: false }, undone: false }, ...hist],
+        }));
+      }
+      if (url === '/api/undo') {
+        return new Response(JSON.stringify({ ok: true, restoredCid: CID_1, entry: { prev: { title: emojiTitle } }, status: initialConvs[0], history: hist }));
+      }
+      return new Response('{}');
+    },
+    MutationObserver: class { observe() {} disconnect() {} },
+    setTimeout, clearTimeout,
+    setInterval: (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; },
+    clearInterval: () => {},
+    Date, Promise, Number, String, Array, Map, Set, Math, Boolean, JSON, console,
+  };
+  sandbox.window = sandbox;
+  vm.runInNewContext(panelJs, sandbox);
+  await new Promise((r) => setTimeout(r, 30));
+
+  // M6: dark-theme + highlight-active stays dark!
+  assert.equal(docEl.getAttribute('data-at-theme'), 'dark');
+
+  // Feature 4: live counts on filter buttons + archived search passthrough banner
+  assert.equal(byId.get('flt-all').children[1].textContent, '1');
+  assert.equal(byId.get('flt-archived').children[1].textContent, '1');
+  byId.get('search-input').value = 'Archived Secret';
+  byId.get('search-input').dispatch('input');
+  assert.equal(byId.get('chats-list').children[0].className, 'archived-banner');
+  byId.get('search-input').value = '';
+  byId.get('search-input').dispatch('input');
+
+  // L3: history diff shows state transition instead of identical "Title → Title"
+  const histArrow = byId.get('history-list').children[0].children[2].textContent;
+  assert.equal(histArrow, '普通 → 已归档');
+
+  // Feature 1: clicking title triggers /api/focus
+  const firstRow = byId.get('chats-list').children[1];
+  firstRow.children[0].children[0].dispatch('click');
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(focusedCid, CID_1);
+
+  // Feature 2: running pill rendered & arming archive shows warning toast
+  assert.equal(firstRow.children[0].children[1].className, 'run-pill');
+  firstRow.children[1].children[3].dispatch('click');
+  assert.equal(byId.get('toast').getAttribute('data-warn'), '1');
+
+  // Feature 5: inline rename submits to /api/rename
+  firstRow.children[1].children[4].dispatch('click');
+  const renRow = byId.get('chats-list').children[1].children[0];
+  assert.equal(renRow.className, 'rename-row');
+  renRow.children[0].value = 'Clean Title';
+  renRow.children[0].dispatch('input');
+  renRow.children[1].dispatch('click');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(renamedPayload?.title, 'Clean Title');
+
+  // Feature 3: batch mode select visible + batch done
+  byId.get('batch-toggle-btn').dispatch('click');
+  byId.get('batch-select-all').dispatch('click');
+  byId.get('batch-done-btn').dispatch('click');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(batchPayload, { cids: [CID_1], mode: 'normal' });
+  byId.get('batch-toggle-btn').dispatch('click');
+
+  // H3: background 15s refreshAll race does NOT overwrite newer user Done click, and historyPersistError warns!
+  intervals[0].fn();
+  await new Promise((r) => setTimeout(r, 15));
+  const rowAgain = byId.get('chats-list').children[1];
+  rowAgain.children[1].children[2].dispatch('click');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(byId.get('toast').getAttribute('data-warn'), '1');
+  slowConvResolve();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(byId.get('chats-list').children[0].children[0].textContent, '普通对话');
+
+  // L3: copy button honestly reports failure when both clipboard APIs fail
+  byId.get('copy-flag-btn').dispatch('click');
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(byId.get('copy-flag-btn').textContent, '复制失败');
+
+  // L3: undo toast clips emoji cleanly without lone UTF-16 high surrogate
+  const undoBtn = byId.get('history-list').children[0].children[0].children[1];
+  undoBtn.dispatch('click');
+  await new Promise((r) => setTimeout(r, 20));
+  const t = byId.get('toast-msg').textContent;
+  const lastUnit = t.charCodeAt(t.length - 1);
+  assert.equal(lastUnit >= 0xd800 && lastUnit <= 0xdbff, false);
+
+  // Bilingual i18n parity check (zh-CN <-> en)
+  const zhKeys = Object.keys(MESSAGES['zh-CN']).sort();
+  const enKeys = Object.keys(MESSAGES.en).sort();
+  assert.deepEqual(zhKeys, enKeys);
 });

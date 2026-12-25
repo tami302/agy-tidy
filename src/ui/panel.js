@@ -16,28 +16,78 @@
   let activeTab = 'chats';
   let filterMode = 'all';
   let searchQuery = '';
-
-  function syncHostTheme() {
-    const html = document.documentElement;
-    const cls = `${html.className || ''} ${document.body?.className || ''}`.toLowerCase();
-    const cs = (html.style?.colorScheme || '').toLowerCase();
-    if (cls.includes('light') || cs === 'light') {
-      html.setAttribute('data-at-theme', 'light');
-      return;
-    }
-    if (cls.includes('dark') || cs === 'dark') {
-      html.setAttribute('data-at-theme', 'dark');
-      return;
-    }
-    html.removeAttribute('data-at-theme');
-  }
+  let sortBy = 'recent'; // 'recent' | 'title'
+  let showArchivedMatches = false;
+  let batchMode = false;
+  let selectedCids = new Set();
+  let batchArchArmed = false;
+  let batchArchTimer = 0;
+  let renamingCid = '';
+  let renameDraft = '';
   let guideOpen = false;
   let armedCid = '';
   let armedTimer = 0;
   let toastTimer = 0;
   let toastEntryId = '';
+  let copyTimer = 0;
+  let copyFeedback = '';
   let busy = false;
   let prefBusy = false;
+  let lastConvSig = '';
+  let lastHistSig = '';
+
+  function clipText(str, maxChars) {
+    return Array.from(String(str || '')).slice(0, maxChars).join('');
+  }
+
+  function fmtTpl(tpl, vars = {}) {
+    return String(tpl || '').replace(/\{(\w+)\}/g, (_, k) => String(vars[k] ?? ''));
+  }
+
+  function stripPrefixes(title) {
+    let s = String(title || '').trim();
+    while (true) {
+      if (s.startsWith('★')) s = s.slice(1).trimStart();
+      else if (s.startsWith('//')) s = s.slice(2).trimStart();
+      else if (s.startsWith('▸')) s = s.slice(1).trimStart();
+      else break;
+    }
+    return s;
+  }
+
+  function hasExactToken(tokens, candidates) {
+    for (const c of candidates) {
+      if (tokens.includes(c)) return true;
+    }
+    return false;
+  }
+
+  function syncHostTheme() {
+    const html = document.documentElement;
+    const explicit = (
+      html.getAttribute?.('data-ag-cs-theme') ||
+      html.getAttribute?.('data-theme') ||
+      ''
+    ).toLowerCase();
+    if (explicit === 'light' || explicit === 'dark') {
+      html.setAttribute('data-at-theme', explicit);
+      return;
+    }
+    const tokens = `${html.className || ''} ${document.body?.className || ''}`
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+    const cs = (html.style?.colorScheme || '').toLowerCase();
+    if (hasExactToken(tokens, ['theme-light', 'light-theme', 'light']) || cs === 'light') {
+      html.setAttribute('data-at-theme', 'light');
+      return;
+    }
+    if (hasExactToken(tokens, ['theme-dark', 'dark-theme', 'dark']) || cs === 'dark') {
+      html.setAttribute('data-at-theme', 'dark');
+      return;
+    }
+    html.removeAttribute('data-at-theme');
+  }
 
   async function apiGet(url) {
     const res = await transportFetch(url, { method: 'GET' });
@@ -51,6 +101,28 @@
       body: JSON.stringify(body || {}),
     });
     return res.json();
+  }
+
+  async function copyText(txt) {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(txt);
+        return true;
+      }
+    } catch {}
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = txt;
+      ta.setAttribute('readonly', '');
+      ta.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0;pointer-events:none';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = Boolean(document.execCommand?.('copy'));
+      ta.remove();
+      return ok;
+    } catch {
+      return false;
+    }
   }
 
   function showToast(text, isWarn = false, undoId = '') {
@@ -68,7 +140,7 @@
       toastTimer = 0;
       el.setAttribute('data-show', '0');
       toastEntryId = '';
-    }, toastEntryId ? 4800 : 2000);
+    }, toastEntryId ? 4800 : 2200);
   }
 
   function clearArm() {
@@ -76,6 +148,14 @@
     if (armedTimer) {
       clearTimeout(armedTimer);
       armedTimer = 0;
+    }
+  }
+
+  function clearBatchArm() {
+    batchArchArmed = false;
+    if (batchArchTimer) {
+      clearTimeout(batchArchTimer);
+      batchArchTimer = 0;
     }
   }
 
@@ -90,6 +170,46 @@
     return `${mm}-${dd} ${hh}:${mi}`;
   }
 
+  function stateLabel(snap) {
+    if (!snap || typeof snap !== 'object') return msg.stateNormal || 'Open';
+    if (snap.archived) return msg.stateArchived || 'Archived';
+    const t = String(snap.title || '').trimStart();
+    if (snap.pinned && (t.startsWith('★') || t.startsWith('//'))) return msg.stateStar || '★ Pin';
+    if (snap.pinned) return msg.stateActive || '▸ Active';
+    return msg.stateNormal || 'Open';
+  }
+
+  function setSegButtonContent(btn, label, count) {
+    if (!btn) return;
+    btn.textContent = '';
+    const txt = document.createElement('span');
+    txt.textContent = label;
+    btn.appendChild(txt);
+    if (initialLoaded && state?.apiConfigured && typeof count === 'number') {
+      const cnt = document.createElement('span');
+      cnt.className = 'seg-cnt';
+      cnt.textContent = String(count);
+      btn.appendChild(cnt);
+    }
+  }
+
+  function computeCounts() {
+    let openCount = 0;
+    let permCount = 0;
+    let activeCount = 0;
+    let archivedCount = 0;
+    for (const c of conversations) {
+      if (c.archived) {
+        archivedCount++;
+      } else {
+        openCount++;
+        if (c.mode === 'star') permCount++;
+        else if (c.mode === 'active') activeCount++;
+      }
+    }
+    return { openCount, permCount, activeCount, archivedCount };
+  }
+
   function renderChrome() {
     if (!state) return;
     msg = state.messages || {};
@@ -101,7 +221,7 @@
       document.documentElement.style.setProperty('--at-font-mono', state.hostFonts.mono);
     }
     $('app-name').textContent = msg.appName || 'AGY Tidy';
-    $('app-ver').textContent = `v${state.version || '0.1.0'}`;
+    $('app-ver').textContent = state.version ? `v${state.version}` : '';
     $('app-sub').textContent = msg.subtitle || '';
     $('lang-btn').textContent = msg.langSwitch || 'EN';
     $('lang-btn').title = msg.langSwitchTitle || '';
@@ -110,17 +230,32 @@
     $('tab-chats').textContent = msg.tabConversations || 'Chats';
     $('tab-history-label').textContent = msg.tabHistory || 'Undo History';
     $('safe-badge').textContent = msg.safeBadge || '';
-    $('flt-all').textContent = msg.filterAll || 'All';
-    $('flt-permanent').textContent = msg.filterPermanent || '★ Pin';
-    $('flt-active').textContent = msg.filterActive || '▸ Active';
-    $('flt-archived').textContent = msg.filterArchived || 'Archived';
+
+    const counts = computeCounts();
+    setSegButtonContent($('flt-all'), msg.filterAll || 'All', counts.openCount);
+    setSegButtonContent($('flt-permanent'), msg.filterPermanent || '★ Pin', counts.permCount);
+    setSegButtonContent($('flt-active'), msg.filterActive || '▸ Active', counts.activeCount);
+    setSegButtonContent($('flt-archived'), msg.filterArchived || 'Archived', counts.archivedCount);
+
     $('search-input').placeholder = msg.searchPlaceholder || 'Filter…';
+    const sortBtn = $('sort-toggle-btn');
+    if (sortBtn) {
+      sortBtn.textContent = sortBy === 'title' ? (msg.sortTitle || 'A–Z') : (msg.sortRecent || 'Recent');
+      sortBtn.title = msg.tipSortToggle || 'Toggle sort order';
+      sortBtn.setAttribute('data-active', sortBy === 'title' ? '1' : '0');
+    }
+    const batchBtn = $('batch-toggle-btn');
+    if (batchBtn) {
+      batchBtn.textContent = batchMode ? (msg.btnBatchExit || 'Done') : (msg.btnBatch || 'Batch');
+      batchBtn.setAttribute('data-active', batchMode ? '1' : '0');
+    }
 
     const cap = state.capsule || { state: 'no-debug-port', enabled: true };
     const card = $('capsule-card');
     card.setAttribute('data-state', cap.state || 'no-debug-port');
     let statusText = msg.capsuleStatusNoDebug;
     if (cap.state === 'connected') statusText = msg.capsuleStatusConnected;
+    else if (cap.state === 'waiting-page') statusText = msg.capsuleStatusWaiting;
     else if (cap.state === 'disabled') statusText = msg.capsuleStatusDisabled;
     else if (cap.state === 'error') statusText = msg.capsuleStatusError;
     $('capsule-status-text').textContent = statusText || '';
@@ -128,7 +263,10 @@
     const toggleBtn = $('capsule-toggle-btn');
     toggleBtn.textContent = cap.enabled ? (msg.capsuleToggleOff || 'Hide') : (msg.capsuleToggleOn || 'Enable');
 
-    const needsGuide = (cap.enabled && cap.state !== 'connected') || (state.preferences?.autoSortPinned !== 'off' && !cap.cdpConnected);
+    const portOpenWaiting = cap.state === 'waiting-page';
+    const needsGuide =
+      (cap.enabled && cap.state !== 'connected' && !portOpenWaiting) ||
+      (state.preferences?.autoSortPinned !== 'off' && !cap.cdpConnected && !portOpenWaiting);
     const guideBtn = $('capsule-guide-btn');
     guideBtn.hidden = !needsGuide;
     guideBtn.textContent = guideOpen ? (msg.capsuleGuideHide || 'Hide guide') : (msg.capsuleGuideBtn || 'How to enable');
@@ -145,7 +283,7 @@
     $('sort-star').setAttribute('data-active', autoSort === 'star-first' ? '1' : '0');
     $('sort-active').setAttribute('data-active', autoSort === 'active-first' ? '1' : '0');
     const sortHint = $('autosort-hint');
-    const cdpReady = Boolean(cap.cdpConnected || cap.state === 'connected');
+    const cdpReady = Boolean(cap.cdpConnected || cap.state === 'connected' || portOpenWaiting);
     sortHint.textContent = msg.autoSortNeedDebug || '';
     sortHint.hidden = autoSort === 'off' || cdpReady;
 
@@ -154,7 +292,9 @@
     $('guide-title').textContent = msg.capsuleGuideTitle || '';
     $('guide-intro').textContent = msg.capsuleGuideIntro || '';
     $('flag-code').textContent = cap.debugFlags || '--remote-debugging-port=0 --remote-debugging-address=127.0.0.1';
-    $('copy-flag-btn').textContent = msg.capsuleGuideCopy || 'Copy';
+    if (!copyFeedback) {
+      $('copy-flag-btn').textContent = msg.capsuleGuideCopy || 'Copy';
+    }
     $('guide-win').textContent = msg.capsuleGuideWin || '';
     $('guide-mac').textContent = msg.capsuleGuideMac || '';
     $('guide-linux').textContent = msg.capsuleGuideLinux || '';
@@ -177,44 +317,272 @@
     $('flt-archived').setAttribute('data-active', filterMode === 'archived' ? '1' : '0');
   }
 
+  function sortList(list) {
+    const arr = [...list];
+    if (sortBy === 'title') {
+      const loc = state?.preferences?.locale || 'en';
+      arr.sort((a, b) =>
+        stripPrefixes(a.title || '').localeCompare(stripPrefixes(b.title || ''), loc, { sensitivity: 'base' })
+      );
+      return arr;
+    }
+    arr.sort((a, b) => {
+      const ta = Date.parse(a.updateTime || '') || 0;
+      const tb = Date.parse(b.updateTime || '') || 0;
+      return tb - ta;
+    });
+    return arr;
+  }
+
+  function getFilteredConversations() {
+    const q = searchQuery.trim().toLowerCase();
+    const matchesQuery = (c) => !q || (c.title || '').toLowerCase().includes(q);
+    const primary = conversations.filter((c) => {
+      if (filterMode === 'all' && c.archived) return false;
+      if (filterMode === 'permanent' && c.mode !== 'star') return false;
+      if (filterMode === 'active' && c.mode !== 'active') return false;
+      if (filterMode === 'archived' && !c.archived) return false;
+      return matchesQuery(c);
+    });
+    const archivedMatches =
+      filterMode === 'all' && q
+        ? conversations.filter((c) => c.archived && matchesQuery(c))
+        : [];
+    return { primary, archivedMatches };
+  }
+
+  function renderBatchBar(visibleItems) {
+    const bar = $('batch-bar');
+    if (!bar) return;
+    if (!batchMode || activeTab !== 'chats' || !state?.apiConfigured) {
+      bar.hidden = true;
+      return;
+    }
+    // Prune stale selections no longer in conversations
+    const existing = new Set(conversations.map((c) => c.cid));
+    for (const id of [...selectedCids]) {
+      if (!existing.has(id)) selectedCids.delete(id);
+    }
+    bar.hidden = false;
+    const count = selectedCids.size;
+    $('batch-count').textContent = fmtTpl(msg.batchSelected || '{n} selected', { n: count });
+    $('batch-select-all').textContent = msg.batchSelectAll || 'Select visible';
+    $('batch-clear').textContent = msg.batchSelectNone || 'Clear';
+
+    const selectedList = conversations.filter((c) => selectedCids.has(c.cid));
+    const allSelectedArchived = count > 0 && selectedList.every((c) => c.archived);
+    const showRestore = filterMode === 'archived' || allSelectedArchived;
+
+    const doneBtn = $('batch-done-btn');
+    const restoreBtn = $('batch-restore-btn');
+    const archBtn = $('batch-archive-btn');
+    doneBtn.hidden = showRestore;
+    restoreBtn.hidden = !showRestore;
+    archBtn.hidden = filterMode === 'archived';
+
+    doneBtn.textContent = msg.batchDone || 'Batch Done';
+    restoreBtn.textContent = msg.batchRestore || 'Batch Restore';
+    if (batchArchArmed) {
+      archBtn.setAttribute('data-armed', '1');
+      archBtn.textContent = fmtTpl(msg.batchConfirmArchive || 'Archive ({n})?', { n: count });
+    } else {
+      archBtn.removeAttribute('data-armed');
+      archBtn.textContent = msg.batchArchive || 'Batch Archive';
+    }
+    doneBtn.disabled = busy || count === 0;
+    restoreBtn.disabled = busy || count === 0;
+    archBtn.disabled = busy || count === 0;
+    $('batch-select-all').disabled = busy || !visibleItems.length;
+    $('batch-clear').disabled = busy || count === 0;
+  }
+
+  async function doFocusChat(item) {
+    if (!item?.cid) return;
+    try {
+      const res = await apiPost('/api/focus', { cid: item.cid });
+      if (res?.ok) {
+        showToast(msg.toastJumped || 'Switched conversation');
+        return;
+      }
+    } catch {}
+    const copied = await copyText(item.title || item.cid);
+    showToast(
+      copied ? (msg.toastCopiedTitle || 'Title copied') : (msg.toastCopyFailed || 'Copy failed'),
+      !copied
+    );
+  }
+
+  async function doRename(item, nextRaw) {
+    if (busy) return;
+    const trimmed = String(nextRaw || '').trim();
+    if (!stripPrefixes(trimmed)) {
+      showToast(msg.toastRenameEmpty || 'Title cannot be empty', true);
+      return;
+    }
+    refreshSeq++;
+    busy = true;
+    try {
+      const res = await apiPost('/api/rename', { cid: item.cid, title: trimmed });
+      if (res?.ok && res.status) {
+        renamingCid = '';
+        renameDraft = '';
+        const idx = conversations.findIndex((c) => c.cid === item.cid);
+        if (idx >= 0) conversations[idx] = res.status;
+        if (Array.isArray(res.history)) historyItems = res.history;
+        if (res.historyPersistError) {
+          showToast(msg.toastHistorySaveWarn || 'Undo history failed to save', true);
+        } else if (!res.unchanged) {
+          showToast(msg.toastRenamed || 'Title updated', false, res.entryId || '');
+        }
+      } else {
+        showToast(res?.error || msg.toastFailed || 'Failed', true);
+      }
+    } catch {
+      showToast(msg.toastFailed || 'Failed', true);
+    } finally {
+      busy = false;
+      renderChrome();
+      renderConversations(true);
+      renderHistory(true);
+    }
+  }
+
   function makeConvRow(item) {
     const card = document.createElement('div');
     card.className = 'row-card';
+    const isSelected = batchMode && selectedCids.has(item.cid);
+    if (isSelected) card.setAttribute('data-selected', '1');
+
+    if (renamingCid === item.cid) {
+      const row = document.createElement('div');
+      row.className = 'rename-row';
+      const inp = document.createElement('input');
+      inp.type = 'text';
+      inp.className = 'rename-input';
+      inp.value = renameDraft;
+      inp.placeholder = msg.renamePlaceholder || 'New title…';
+      inp.addEventListener('input', (e) => { renameDraft = e.target.value; });
+      inp.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); void doRename(item, renameDraft); }
+        else if (e.key === 'Escape') {
+          e.preventDefault();
+          renamingCid = '';
+          renameDraft = '';
+          renderConversations(true);
+        }
+      });
+      const bSave = document.createElement('button');
+      bSave.type = 'button';
+      bSave.className = 'mini-btn primary';
+      bSave.disabled = busy;
+      bSave.textContent = msg.btnSave || 'Save';
+      bSave.addEventListener('click', () => void doRename(item, renameDraft));
+
+      const bCancel = document.createElement('button');
+      bCancel.type = 'button';
+      bCancel.className = 'mini-btn';
+      bCancel.disabled = busy;
+      bCancel.textContent = msg.btnCancel || 'Cancel';
+      bCancel.addEventListener('click', () => {
+        renamingCid = '';
+        renameDraft = '';
+        renderConversations(true);
+      });
+      row.append(inp, bSave, bCancel);
+      card.appendChild(row);
+      setTimeout(() => { try { inp.focus?.(); inp.select?.(); } catch {} }, 0);
+      return card;
+    }
 
     const top = document.createElement('div');
     top.className = 'row-top';
-    const ttl = document.createElement('div');
-    ttl.className = 'row-title';
-    ttl.textContent = item.title || msg.untitled || 'Untitled';
-    ttl.title = ttl.textContent;
+
+    if (batchMode) {
+      const chk = document.createElement('input');
+      chk.type = 'checkbox';
+      chk.className = 'row-check';
+      chk.checked = isSelected;
+      chk.addEventListener('change', (e) => {
+        e.stopPropagation();
+        clearBatchArm();
+        if (chk.checked) selectedCids.add(item.cid);
+        else selectedCids.delete(item.cid);
+        renderConversations(true);
+      });
+      top.appendChild(chk);
+    }
+
+    const displayTitle = item.title || msg.untitled || 'Untitled';
+    const ttl = document.createElement('button');
+    ttl.type = 'button';
+    ttl.className = 'row-title-btn';
+    ttl.textContent = displayTitle;
+    ttl.title = batchMode ? displayTitle : `${displayTitle}\n${msg.tipOpenChat || 'Click to open'}`;
+    ttl.addEventListener('click', () => {
+      if (batchMode) {
+        clearBatchArm();
+        if (selectedCids.has(item.cid)) selectedCids.delete(item.cid);
+        else selectedCids.add(item.cid);
+        renderConversations(true);
+        return;
+      }
+      void doFocusChat(item);
+    });
+    top.appendChild(ttl);
+
+    if (item.isRunning) {
+      const rp = document.createElement('span');
+      rp.className = 'run-pill';
+      rp.title = msg.tipRunning || 'Running';
+      const dot = document.createElement('span');
+      dot.className = 'run-dot';
+      const lbl = document.createElement('span');
+      lbl.textContent = msg.badgeRunning || 'Running';
+      rp.append(dot, lbl);
+      top.appendChild(rp);
+    }
+
     const meta = document.createElement('span');
     meta.className = 'row-meta';
     meta.textContent = fmtTime(item.updateTime);
-    top.append(ttl, meta);
+    top.appendChild(meta);
+
+    if (batchMode) {
+      card.appendChild(top);
+      return card;
+    }
 
     const acts = document.createElement('div');
     acts.className = 'row-actions';
 
+    const isStar = item.mode === 'star';
+    const isActive = item.mode === 'active';
+
     const bStar = document.createElement('button');
     bStar.type = 'button';
     bStar.className = 'act-btn star';
-    bStar.setAttribute('data-on', item.mode === 'star' ? '1' : '0');
+    bStar.setAttribute('data-on', isStar ? '1' : '0');
     bStar.textContent = item.slashLocked ? (msg.btnStarSlash || '// Pin') : (msg.btnStar || '★ Pin');
+    bStar.title = isStar
+      ? (item.slashLocked ? (msg.tipStarSlashOn || '') : (msg.tipStarOn || ''))
+      : (msg.tipStarOff || '');
     bStar.disabled = busy;
     bStar.addEventListener('click', () => void doSetMode(item, 'star'));
 
     const bAct = document.createElement('button');
     bAct.type = 'button';
     bAct.className = 'act-btn active';
-    bAct.setAttribute('data-on', item.mode === 'active' ? '1' : '0');
+    bAct.setAttribute('data-on', isActive ? '1' : '0');
     bAct.textContent = msg.btnActive || '▸ Active';
+    bAct.title = isActive ? (msg.tipActiveOn || '') : (msg.tipActiveOff || '');
     bAct.disabled = busy;
     bAct.addEventListener('click', () => void doSetMode(item, 'active'));
 
     const bDone = document.createElement('button');
     bDone.type = 'button';
     bDone.className = 'act-btn';
-    bDone.textContent = msg.btnDone || 'Done';
+    bDone.textContent = item.archived ? (msg.btnRestore || 'Restore') : (msg.btnDone || 'Done');
+    bDone.title = item.archived ? (msg.tipRestore || '') : (msg.tipDone || '');
     bDone.disabled = busy || item.mode === 'normal';
     bDone.addEventListener('click', () => void doSetMode(item, 'normal'));
 
@@ -224,15 +592,54 @@
     const isArmed = armedCid === item.cid;
     if (isArmed) bArch.setAttribute('data-armed', '1');
     bArch.textContent = isArmed ? (msg.btnConfirm || 'Sure?') : (msg.btnArchive || 'Archive');
+    bArch.title = isArmed ? (msg.tipArchiveArmed || '') : (msg.tipArchive || '');
     bArch.disabled = busy || item.archived;
     bArch.addEventListener('click', () => void doSetMode(item, 'archive'));
 
-    acts.append(bStar, bAct, bDone, bArch);
+    const bRen = document.createElement('button');
+    bRen.type = 'button';
+    bRen.className = 'act-btn';
+    bRen.textContent = msg.btnRename || 'Rename';
+    bRen.title = msg.tipRename || 'Rename';
+    bRen.disabled = busy;
+    bRen.addEventListener('click', () => {
+      clearArm();
+      renamingCid = item.cid;
+      renameDraft = stripPrefixes(item.title || '');
+      renderConversations(true);
+    });
+
+    acts.append(bStar, bAct, bDone, bArch, bRen);
     card.append(top, acts);
     return card;
   }
 
-  function renderConversations() {
+  function computeConvSignature() {
+    return JSON.stringify([
+      initialLoaded,
+      Boolean(state?.apiConfigured),
+      state?.preferences?.locale || 'en',
+      filterMode,
+      searchQuery,
+      sortBy,
+      showArchivedMatches,
+      batchMode,
+      [...selectedCids].sort(),
+      batchArchArmed,
+      renamingCid,
+      armedCid,
+      busy,
+      conversationsTruncated,
+      conversations.map((c) => [c.cid, c.title, c.mode, c.archived, c.isRunning, c.updateTime]),
+    ]);
+  }
+
+  function renderConversations(force = false) {
+    if (!force && renamingCid) return;
+    const sig = computeConvSignature();
+    if (!force && sig === lastConvSig) return;
+    lastConvSig = sig;
+
     const wrap = $('chats-list');
     wrap.textContent = '';
 
@@ -241,6 +648,7 @@
       box.className = 'empty-state';
       box.textContent = msg.convLoading || 'Loading conversations…';
       wrap.appendChild(box);
+      renderBatchBar([]);
       return;
     }
 
@@ -249,24 +657,19 @@
       box.className = 'empty-state';
       box.textContent = msg.convOffline || 'Offline';
       wrap.appendChild(box);
+      renderBatchBar([]);
       return;
     }
 
-    const q = searchQuery.trim().toLowerCase();
-    const filtered = conversations.filter((c) => {
-      if (filterMode === 'all' && c.archived) return false;
-      if (filterMode === 'permanent' && c.mode !== 'star') return false;
-      if (filterMode === 'active' && c.mode !== 'active') return false;
-      if (filterMode === 'archived' && !c.archived) return false;
-      if (q && !(c.title || '').toLowerCase().includes(q)) return false;
-      return true;
-    });
+    const { primary, archivedMatches } = getFilteredConversations();
+    const visibleForBatch = showArchivedMatches ? [...primary, ...archivedMatches] : primary;
 
-    if (!filtered.length) {
+    if (!primary.length && !archivedMatches.length) {
       const box = document.createElement('div');
       box.className = 'empty-state';
       box.textContent = msg.convEmpty || 'No matching conversations';
       wrap.appendChild(box);
+      renderBatchBar([]);
       return;
     }
 
@@ -277,7 +680,7 @@
       { key: 'archived', label: msg.sectionArchived || 'Archived', items: [] },
     ];
     const byKey = new Map(groups.map((g) => [g.key, g]));
-    for (const item of filtered) {
+    for (const item of primary) {
       (byKey.get(item.mode) || byKey.get('normal')).items.push(item);
     }
 
@@ -291,7 +694,31 @@
       right.textContent = String(g.items.length);
       hd.append(left, right);
       wrap.appendChild(hd);
-      for (const item of g.items) wrap.appendChild(makeConvRow(item));
+      for (const item of sortList(g.items)) wrap.appendChild(makeConvRow(item));
+    }
+
+    if (archivedMatches.length) {
+      const banner = document.createElement('div');
+      banner.className = 'archived-banner';
+      const info = document.createElement('span');
+      info.textContent = fmtTpl(msg.searchArchivedBanner || '{n} more matches in Archived', {
+        n: archivedMatches.length,
+      });
+      const toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.className = 'link-btn';
+      toggle.textContent = showArchivedMatches
+        ? (msg.searchArchivedHide || 'Hide')
+        : (msg.searchArchivedShow || 'Show');
+      toggle.addEventListener('click', () => {
+        showArchivedMatches = !showArchivedMatches;
+        renderConversations(true);
+      });
+      banner.append(info, toggle);
+      wrap.appendChild(banner);
+      if (showArchivedMatches) {
+        for (const item of sortList(archivedMatches)) wrap.appendChild(makeConvRow(item));
+      }
     }
 
     if (conversationsTruncated) {
@@ -300,9 +727,18 @@
       note.textContent = msg.convTruncated || 'Showing the most recent 2,000 conversations; older items are omitted.';
       wrap.appendChild(note);
     }
+    renderBatchBar(visibleForBatch);
   }
 
-  function renderHistory() {
+  function renderHistory(force = false) {
+    const sig = JSON.stringify([
+      state?.preferences?.locale || 'en',
+      busy,
+      historyItems.map((h) => [h.id, h.undone, h.label]),
+    ]);
+    if (!force && sig === lastHistSig) return;
+    lastHistSig = sig;
+
     const wrap = $('history-list');
     wrap.textContent = '';
     if (!historyItems.length) {
@@ -341,11 +777,33 @@
 
       const ttl = document.createElement('div');
       ttl.className = 'row-title';
-      ttl.textContent = it.prev?.title || it.next?.title || msg.untitled || 'Untitled';
 
       const diff = document.createElement('div');
       diff.className = 'hist-arrow';
-      diff.textContent = `${it.prev?.title || ''} → ${it.next?.title || ''}`;
+
+      if (it.kind === 'batch' && Array.isArray(it.items)) {
+        ttl.textContent = fmtTpl(msg.histBatchSummary || '{n} conversations', { n: it.items.length });
+        const preview = it.items
+          .slice(0, 3)
+          .map((x) => x.prev?.title || x.next?.title || x.cid?.slice(0, 8))
+          .join(' · ');
+        diff.textContent = it.items.length > 3 ? `${preview} …` : preview;
+        diff.title = it.items.map((x) => x.prev?.title || x.next?.title || x.cid).join('\n');
+      } else {
+        ttl.textContent = it.prev?.title || it.next?.title || msg.untitled || 'Untitled';
+        const prevState = stateLabel(it.prev);
+        const nextState = stateLabel(it.next);
+        const prevTitle = it.prev?.title || '';
+        const nextTitle = it.next?.title || '';
+        if (prevState !== nextState) {
+          diff.textContent = `${prevState} → ${nextState}`;
+        } else if (prevTitle !== nextTitle) {
+          diff.textContent = `${prevTitle} → ${nextTitle}`;
+        } else {
+          diff.textContent = `${prevState} → ${nextState}`;
+        }
+        diff.title = `[${prevState}] ${prevTitle} → [${nextState}] ${nextTitle}`;
+      }
 
       card.append(top, ttl, diff);
       wrap.appendChild(card);
@@ -362,10 +820,13 @@
       if (armedCid !== item.cid) {
         clearArm();
         armedCid = item.cid;
-        renderConversations();
+        renderConversations(true);
+        if (item.isRunning) {
+          showToast(msg.toastRunningArchiveWarn || 'Chat is currently running! Click again to archive', true);
+        }
         armedTimer = setTimeout(() => {
           clearArm();
-          renderConversations();
+          renderConversations(true);
         }, 2600);
         return;
       }
@@ -374,19 +835,24 @@
       clearArm();
     }
 
+    refreshSeq++;
     busy = true;
-    renderConversations();
+    renderConversations(true);
     try {
       const res = await apiPost('/api/set-mode', { cid: item.cid, mode });
       if (res?.ok && res.status) {
         const idx = conversations.findIndex((c) => c.cid === item.cid);
         if (idx >= 0) conversations[idx] = res.status;
         if (Array.isArray(res.history)) historyItems = res.history;
-        const eid = res.entryId || '';
-        if (mode === 'star') showToast(res.toggledOff ? msg.toastStarOff : msg.toastStarOn, false, res.toggledOff ? eid : '');
-        else if (mode === 'active') showToast(res.toggledOff ? msg.toastActiveOff : msg.toastActiveOn, false, res.toggledOff ? eid : '');
-        else if (mode === 'normal') showToast(msg.toastDone, false, eid);
-        else if (mode === 'archive') showToast(msg.toastArchived, false, eid);
+        if (res.historyPersistError) {
+          showToast(msg.toastHistorySaveWarn || 'Undo history failed to save', true);
+        } else {
+          const eid = res.entryId || '';
+          if (mode === 'star') showToast(res.toggledOff ? msg.toastStarOff : msg.toastStarOn, false, eid);
+          else if (mode === 'active') showToast(res.toggledOff ? msg.toastActiveOff : msg.toastActiveOn, false, eid);
+          else if (mode === 'normal') showToast(res.wasArchived ? msg.toastUnarchived : msg.toastDone, false, eid);
+          else if (mode === 'archive') showToast(msg.toastArchived, false, eid);
+        }
       } else {
         showToast(res?.error || msg.toastFailed || 'Failed', true);
       }
@@ -395,25 +861,112 @@
     } finally {
       busy = false;
       renderChrome();
-      renderConversations();
-      renderHistory();
+      renderConversations(true);
+      renderHistory(true);
+    }
+  }
+
+  async function doBatch(mode) {
+    if (busy || selectedCids.size === 0) return;
+    if (mode === 'archive') {
+      if (!batchArchArmed) {
+        batchArchArmed = true;
+        renderConversations(true);
+        const hasRunning = conversations.some((c) => selectedCids.has(c.cid) && c.isRunning);
+        if (hasRunning) {
+          showToast(msg.toastRunningArchiveWarn || 'Running chat selected! Click again to archive', true);
+        }
+        batchArchTimer = setTimeout(() => {
+          clearBatchArm();
+          renderConversations(true);
+        }, 3200);
+        return;
+      }
+      clearBatchArm();
+    } else {
+      clearBatchArm();
+    }
+
+    refreshSeq++;
+    busy = true;
+    renderConversations(true);
+    try {
+      const res = await apiPost('/api/batch-set-mode', { cids: [...selectedCids], mode });
+      if (res?.ok) {
+        if (Array.isArray(res.statuses)) {
+          for (const st of res.statuses) {
+            const idx = conversations.findIndex((c) => c.cid === st.cid);
+            if (idx >= 0) conversations[idx] = st;
+          }
+        }
+        if (Array.isArray(res.history)) historyItems = res.history;
+        selectedCids.clear();
+        if (res.historyPersistError) {
+          showToast(msg.toastHistorySaveWarn || 'Undo history failed to save', true);
+        } else {
+          const tpl =
+            mode === 'archive'
+              ? msg.toastBatchArchived
+              : res.isBatchRestore
+                ? msg.toastBatchRestored
+                : msg.toastBatchDone;
+          let text = fmtTpl(tpl || 'Updated {n}', { n: res.count });
+          if (res.skippedPermanent > 0) {
+            text += ` · ${fmtTpl(msg.batchSkippedPerm || 'Skipped {n}', { n: res.skippedPermanent })}`;
+          }
+          showToast(text, false, res.entryId || '');
+        }
+      } else {
+        showToast(res?.error || msg.batchNoEligible || msg.toastFailed || 'Failed', true);
+      }
+    } catch {
+      showToast(msg.toastFailed || 'Failed', true);
+    } finally {
+      busy = false;
+      renderChrome();
+      renderConversations(true);
+      renderHistory(true);
     }
   }
 
   async function doUndo(entryId) {
     if (busy) return;
+    refreshSeq++;
     busy = true;
-    renderHistory();
+    renderHistory(true);
     try {
       const res = await apiPost('/api/undo', { entryId: entryId || '' });
       if (res?.ok) {
         if (Array.isArray(res.history)) historyItems = res.history;
-        if (res.status && res.restoredCid) {
-          const idx = conversations.findIndex((c) => c.cid === res.restoredCid);
-          if (idx >= 0) conversations[idx] = res.status;
-          else conversations.unshift(res.status);
+        if (res.isBatch && Array.isArray(res.statuses)) {
+          for (const st of res.statuses) {
+            const idx = conversations.findIndex((c) => c.cid === st.cid);
+            if (idx >= 0) conversations[idx] = st;
+            else conversations.unshift(st);
+          }
+          if (res.historyPersistError) {
+            showToast(msg.toastHistorySaveWarn || 'Undo history failed to save', true);
+          } else {
+            const text = res.skippedCount
+              ? fmtTpl(msg.toastBatchPartialConflict || 'Restored {ok}, skipped {skip}', {
+                  ok: res.restoredCount,
+                  skip: res.skippedCount,
+                })
+              : fmtTpl(msg.toastBatchUndoRestored || 'Restored batch of {n}', { n: res.restoredCount });
+            showToast(text, Boolean(res.skippedCount));
+          }
+        } else {
+          if (res.status && res.restoredCid) {
+            const idx = conversations.findIndex((c) => c.cid === res.restoredCid);
+            if (idx >= 0) conversations[idx] = res.status;
+            else conversations.unshift(res.status);
+          }
+          if (res.historyPersistError) {
+            showToast(msg.toastHistorySaveWarn || 'Undo history failed to save', true);
+          } else {
+            showToast(`${msg.toastRestored || 'Restored: '}${clipText(res.entry?.prev?.title || '', 18)}`);
+          }
         }
-        showToast(`${msg.toastRestored || 'Restored: '}${(res.entry?.prev?.title || '').slice(0, 18)}`);
       } else {
         showToast(res?.error || msg.toastUndoFailed || 'Undo failed', true);
       }
@@ -422,8 +975,8 @@
     } finally {
       busy = false;
       renderChrome();
-      renderConversations();
-      renderHistory();
+      renderConversations(true);
+      renderHistory(true);
     }
   }
 
@@ -457,6 +1010,7 @@
     } catch {
       ok = false;
     }
+    if (seq !== refreshSeq) return { ok: true, stale: true };
     initialLoaded = true;
     renderChrome();
     renderTabs();
@@ -469,6 +1023,7 @@
     $('lang-btn').addEventListener('click', async () => {
       if (prefBusy) return;
       prefBusy = true;
+      refreshSeq++;
       try {
         const cur = state?.preferences?.locale || 'en';
         const next = cur === 'zh-CN' ? 'en' : 'zh-CN';
@@ -478,8 +1033,8 @@
           const histRes = await apiGet('/api/history').catch(() => null);
           if (histRes?.ok && Array.isArray(histRes.history)) historyItems = histRes.history;
           renderChrome();
-          renderConversations();
-          renderHistory();
+          renderConversations(true);
+          renderHistory(true);
         } else {
           showToast(res?.error || msg.toastFailed || 'Update failed', true);
         }
@@ -517,6 +1072,7 @@
     $('capsule-toggle-btn').addEventListener('click', async () => {
       if (prefBusy) return;
       prefBusy = true;
+      refreshSeq++;
       try {
         const curOn = state?.preferences?.topbarCapsule !== false;
         const res = await apiPost('/api/preferences', { topbarCapsule: !curOn }).catch(() => null);
@@ -534,6 +1090,7 @@
     async function setAutoSortMode(nextMode) {
       if (prefBusy) return;
       prefBusy = true;
+      refreshSeq++;
       try {
         const res = await apiPost('/api/preferences', {
           autoSortPinned: nextMode,
@@ -543,7 +1100,11 @@
           state = res.state;
           renderChrome();
           if (nextMode !== 'off' && (state.capsule?.cdpConnected || state.capsule?.state === 'connected')) {
-            showToast(msg.toastAutoSorted || 'Reordered native pinned sidebar');
+            if (res.sorted) {
+              showToast(msg.toastAutoSorted || 'Reordered native pinned sidebar');
+            } else {
+              showToast(msg.toastAutoSortFailed || 'Could not reorder native sidebar', true);
+            }
           }
         } else {
           showToast(res?.error || msg.toastFailed || 'Update failed', true);
@@ -563,33 +1124,64 @@
 
     $('copy-flag-btn').addEventListener('click', async () => {
       const txt = $('flag-code').textContent || '';
-      try {
-        await navigator.clipboard.writeText(txt);
-      } catch {
-        const ta = document.createElement('textarea');
-        ta.value = txt;
-        ta.setAttribute('readonly', '');
-        ta.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0;pointer-events:none';
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand('copy');
-        ta.remove();
-      }
-      $('copy-flag-btn').textContent = msg.capsuleGuideCopied || 'Copied';
-      setTimeout(() => {
+      const ok = await copyText(txt);
+      copyFeedback = ok
+        ? (msg.capsuleGuideCopied || 'Copied')
+        : (msg.capsuleGuideCopyFailed || 'Copy failed');
+      $('copy-flag-btn').textContent = copyFeedback;
+      if (!ok) showToast(msg.toastCopyFailed || 'Copy failed', true);
+      if (copyTimer) clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => {
+        copyTimer = 0;
+        copyFeedback = '';
         $('copy-flag-btn').textContent = msg.capsuleGuideCopy || 'Copy';
       }, 1500);
     });
 
-    $('tab-chats').addEventListener('click', () => { clearArm(); activeTab = 'chats'; renderTabs(); renderConversations(); });
-    $('tab-history').addEventListener('click', () => { clearArm(); activeTab = 'history'; renderTabs(); });
-    $('flt-all').addEventListener('click', () => { clearArm(); filterMode = 'all'; renderTabs(); renderConversations(); });
-    $('flt-permanent').addEventListener('click', () => { clearArm(); filterMode = 'permanent'; renderTabs(); renderConversations(); });
-    $('flt-active').addEventListener('click', () => { clearArm(); filterMode = 'active'; renderTabs(); renderConversations(); });
-    $('flt-archived').addEventListener('click', () => { clearArm(); filterMode = 'archived'; renderTabs(); renderConversations(); });
+    $('sort-toggle-btn').addEventListener('click', () => {
+      sortBy = sortBy === 'recent' ? 'title' : 'recent';
+      renderChrome();
+      renderConversations(true);
+    });
+
+    $('batch-toggle-btn').addEventListener('click', () => {
+      clearArm();
+      clearBatchArm();
+      renamingCid = '';
+      batchMode = !batchMode;
+      if (!batchMode) selectedCids.clear();
+      renderChrome();
+      renderConversations(true);
+    });
+
+    $('batch-select-all').addEventListener('click', () => {
+      clearBatchArm();
+      const { primary, archivedMatches } = getFilteredConversations();
+      const list = showArchivedMatches ? [...primary, ...archivedMatches] : primary;
+      for (const item of list) selectedCids.add(item.cid);
+      renderConversations(true);
+    });
+
+    $('batch-clear').addEventListener('click', () => {
+      clearBatchArm();
+      selectedCids.clear();
+      renderConversations(true);
+    });
+
+    $('batch-done-btn').addEventListener('click', () => void doBatch('normal'));
+    $('batch-restore-btn').addEventListener('click', () => void doBatch('normal'));
+    $('batch-archive-btn').addEventListener('click', () => void doBatch('archive'));
+
+    $('tab-chats').addEventListener('click', () => { clearArm(); clearBatchArm(); activeTab = 'chats'; renderTabs(); renderConversations(true); });
+    $('tab-history').addEventListener('click', () => { clearArm(); clearBatchArm(); activeTab = 'history'; renderTabs(); renderHistory(true); });
+    $('flt-all').addEventListener('click', () => { clearArm(); clearBatchArm(); filterMode = 'all'; showArchivedMatches = false; renderTabs(); renderConversations(true); });
+    $('flt-permanent').addEventListener('click', () => { clearArm(); clearBatchArm(); filterMode = 'permanent'; showArchivedMatches = false; renderTabs(); renderConversations(true); });
+    $('flt-active').addEventListener('click', () => { clearArm(); clearBatchArm(); filterMode = 'active'; showArchivedMatches = false; renderTabs(); renderConversations(true); });
+    $('flt-archived').addEventListener('click', () => { clearArm(); clearBatchArm(); filterMode = 'archived'; showArchivedMatches = false; renderTabs(); renderConversations(true); });
     $('search-input').addEventListener('input', (e) => {
       searchQuery = e.target.value || '';
-      renderConversations();
+      if (!searchQuery.trim()) showArchivedMatches = false;
+      renderConversations(true);
     });
     $('toast-undo').addEventListener('click', () => {
       if (toastEntryId) void doUndo(toastEntryId);
@@ -599,13 +1191,13 @@
   syncHostTheme();
   try {
     const themeMo = new MutationObserver(syncHostTheme);
-    themeMo.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style'] });
+    themeMo.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style', 'data-ag-cs-theme', 'data-theme'] });
     if (document.body) themeMo.observe(document.body, { attributes: true, attributeFilter: ['class'] });
   } catch {}
   bindEvents();
   renderConversations();
   void refreshAll();
   setInterval(() => {
-    if (!document.hidden && !busy) void refreshAll();
+    if (!document.hidden && !busy && !renamingCid) void refreshAll();
   }, 15000);
 })();

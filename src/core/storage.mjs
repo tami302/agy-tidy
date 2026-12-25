@@ -5,9 +5,9 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { detectDefaultLocale, normalizeLocale } from './i18n.mjs';
 
-export function resolveDataDir(customDir = '') {
+export function resolveDataDir(customDir = '', env = process.env) {
   if (customDir) return path.resolve(customDir);
-  if (process.env.AGY_TIDY_DATA_DIR) return path.resolve(process.env.AGY_TIDY_DATA_DIR);
+  if (env?.AGY_TIDY_DATA_DIR) return path.resolve(env.AGY_TIDY_DATA_DIR);
   return path.join(os.homedir(), '.gemini', 'config', 'agy-tidy');
 }
 
@@ -90,7 +90,7 @@ export function createPreferencesStore(filePath, { env = process.env, log = () =
 
   function update(patch = {}) {
     const next = { ...current };
-    if (patch && typeof patch === 'object') {
+    if (patch && typeof patch === 'object' && !Array.isArray(patch)) {
       if (typeof patch.locale === 'string' && patch.locale.trim()) {
         next.locale = normalizeLocale(patch.locale);
       }

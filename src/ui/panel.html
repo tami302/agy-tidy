@@ -15,7 +15,7 @@
         <div class="brand-row">
           <span class="brand-mark" aria-hidden="true">★</span>
           <h1 class="brand-name" id="app-name">AGY Tidy</h1>
-          <span class="ver-pill" id="app-ver">v0.1.1</span>
+          <span class="ver-pill" id="app-ver"></span>
         </div>
         <div class="brand-sub" id="app-sub">Zero-token status capsule · 20-step undo</div>
       </div>
@@ -82,9 +82,27 @@
           <button class="seg-btn" id="flt-active" type="button" data-active="0">▸ Active</button>
           <button class="seg-btn" id="flt-archived" type="button" data-active="0">Archived</button>
         </div>
-        <input class="search-input" id="search-input" type="search" placeholder="Filter conversations…">
+        <div class="search-row">
+          <input class="search-input" id="search-input" type="search" placeholder="Filter conversations…">
+          <button class="mini-btn" id="sort-toggle-btn" type="button">Recent</button>
+          <button class="mini-btn" id="batch-toggle-btn" type="button">Batch</button>
+        </div>
       </div>
       <div class="list-wrap" id="chats-list"></div>
+      <div class="batch-bar" id="batch-bar" hidden>
+        <div class="batch-bar-top">
+          <span class="batch-count" id="batch-count">0 selected</span>
+          <div class="batch-links">
+            <button class="link-btn" id="batch-select-all" type="button">Select visible</button>
+            <button class="link-btn" id="batch-clear" type="button">Clear</button>
+          </div>
+        </div>
+        <div class="batch-bar-actions">
+          <button class="mini-btn" id="batch-done-btn" type="button">Batch Done</button>
+          <button class="mini-btn" id="batch-restore-btn" type="button" hidden>Batch Restore</button>
+          <button class="mini-btn warn" id="batch-archive-btn" type="button">Batch Archive</button>
+        </div>
+      </div>
     </section>
 
     <section class="pane" id="pane-history" hidden>

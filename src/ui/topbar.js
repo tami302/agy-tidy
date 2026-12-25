@@ -5,6 +5,7 @@
   const D = W.document;
   const ROOT_ID = 'agy-tidy-topbar';
   const STYLE_ID = 'agy-tidy-topbar-css';
+  const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
   let alive = false;
   let showCapsule = true;
@@ -15,13 +16,16 @@
   const pending = new Map();
   let seq = 1;
 
-  W.__agyTidyConvResolve = (id, resp) => {
-    const e = pending.get(Number(id));
-    if (!e) return;
-    pending.delete(Number(id));
-    clearTimeout(e.timer);
-    e.resolve(resp || { ok: false });
-  };
+  function bindConvResolve() {
+    W.__agyTidyConvResolve = (id, resp) => {
+      const e = pending.get(Number(id));
+      if (!e) return;
+      pending.delete(Number(id));
+      clearTimeout(e.timer);
+      e.resolve(resp || { ok: false });
+    };
+  }
+  bindConvResolve();
 
   function callConv(action, payload = {}) {
     if (typeof W.__agyTidyConvCall !== 'function') {
@@ -63,6 +67,8 @@
   let curStatus = null;
   let busy = false;
   let syncTimer = 0;
+  let moTimer = 0;
+  let clickTimer = 0;
   let archArmed = false;
   let archTimer = 0;
   let toastTimer = 0;
@@ -86,9 +92,17 @@
   const ARCHIVE_SVG = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="5" rx="1"/><path d="M4 9v9a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9"/><path d="M10 13h4"/></svg>';
   const HISTORY_SVG = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg>';
 
+  function clipText(str, maxChars) {
+    return Array.from(String(str || '')).slice(0, maxChars).join('');
+  }
+
+  function fmtTpl(tpl, vars = {}) {
+    return String(tpl || '').replace(/\{(\w+)\}/g, (_, k) => String(vars[k] ?? ''));
+  }
+
   function detectTheme() {
     const html = D.documentElement;
-    const explicit = html?.getAttribute('data-ag-cs-theme');
+    const explicit = html?.getAttribute?.('data-ag-cs-theme') || html?.getAttribute?.('data-theme');
     if (explicit === 'light' || explicit === 'dark') return explicit;
     for (const el of [D.body, html]) {
       const cl = el?.classList;
@@ -119,11 +133,13 @@
     if (st.textContent !== cssText) st.textContent = cssText;
   }
 
-  function getActiveConvId() {
-    const cv = D.querySelector('[data-testid="conversation-view"]');
-    const attr = cv?.getAttribute('data-cascade-id') || '';
-    if (/^[0-9a-f-]{36}$/i.test(attr)) return attr;
-    const m = /\/c\/([0-9a-f-]{36})/i.exec(W.location?.pathname || '');
+  function getActiveConvId(cvEl) {
+    const cv = cvEl !== undefined ? cvEl : D.querySelector('[data-testid="conversation-view"]');
+    const attr = cv?.getAttribute?.('data-cascade-id') || '';
+    if (GUID_RE.test(attr)) return attr;
+    const m = /\/c\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(
+      W.location?.pathname || ''
+    );
     return m ? m[1] : '';
   }
 
@@ -176,7 +192,19 @@
 
   function fmtTime(ms) {
     const d = new Date(Number(ms) || Date.now());
-    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+    const now = new Date();
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mi = String(d.getMinutes()).padStart(2, '0');
+    if (
+      d.getFullYear() !== now.getFullYear() ||
+      d.getMonth() !== now.getMonth() ||
+      d.getDate() !== now.getDate()
+    ) {
+      const mm = String(d.getMonth() + 1).padStart(2, '0');
+      const dd = String(d.getDate()).padStart(2, '0');
+      return `${mm}-${dd} ${hh}:${mi}`;
+    }
+    return `${hh}:${mi}`;
   }
 
   function renderHistory(list) {
@@ -206,8 +234,16 @@
 
       const ttl = D.createElement('span');
       ttl.className = 'agyt-htitle';
-      ttl.textContent = it.prev?.title || it.next?.title || it.cid?.slice(0, 8) || msg.untitled || 'Untitled';
-      ttl.title = `${it.prev?.title || ''} → ${it.next?.title || ''}`;
+      if (it.kind === 'batch' && Array.isArray(it.items)) {
+        ttl.textContent = fmtTpl(msg.histBatchSummary || '{n} conversations', { n: it.items.length });
+        ttl.title = it.items
+          .slice(0, 5)
+          .map((x) => x.prev?.title || x.next?.title || x.cid?.slice(0, 8))
+          .join(', ');
+      } else {
+        ttl.textContent = it.prev?.title || it.next?.title || it.cid?.slice(0, 8) || msg.untitled || 'Untitled';
+        ttl.title = `${it.prev?.title || ''} → ${it.next?.title || ''}`;
+      }
 
       const left = D.createElement('div');
       left.className = 'agyt-hleft';
@@ -250,7 +286,14 @@
       const res = await callConv('undo', { entryId: entryId || '' });
       if (!alive) return;
       if (res?.ok) {
-        if (res.restoredCid === curCid && res.status) {
+        if (res.isBatch && Array.isArray(res.statuses)) {
+          const mine = res.statuses.find((s) => s.cid === curCid);
+          if (mine) {
+            curStatus = mine;
+            lastFetchAt = Date.now();
+            renderState();
+          }
+        } else if (res.restoredCid === curCid && res.status) {
           curStatus = res.status;
           lastFetchAt = Date.now();
           renderState();
@@ -259,8 +302,20 @@
           reorderPinned({ mutatedStatus: res.status || null, promoted: false });
         }
         if (popOpen && Array.isArray(res.history)) renderHistory(res.history);
-        const ttl = res.entry?.prev?.title || '';
-        showToast(`${msg.toastRestored || 'Restored: '}${ttl.slice(0, 16)}`);
+        if (res.historyPersistError) {
+          showToast(msg.toastHistorySaveWarn || 'Undo history failed to save', true);
+        } else if (res.isBatch) {
+          const text = res.skippedCount
+            ? fmtTpl(msg.toastBatchPartialConflict || 'Restored {ok}, skipped {skip}', {
+                ok: res.restoredCount,
+                skip: res.skippedCount,
+              })
+            : fmtTpl(msg.toastBatchUndoRestored || 'Restored {n} chats', { n: res.restoredCount });
+          showToast(text, Boolean(res.skippedCount));
+        } else {
+          const ttl = clipText(res.entry?.prev?.title || '', 16);
+          showToast(`${msg.toastRestored || 'Restored: '}${ttl}`);
+        }
       } else {
         showToast(res?.error || msg.toastUndoFailed || 'Undo failed', true);
       }
@@ -283,23 +338,45 @@
     }
     const moreBtn = D.querySelector('[data-testid="titlebar-more-actions"]');
     const winW = W.innerWidth || 1280;
-    if (!moreBtn) {
-      if (!hasValidPos) root.style.display = 'none';
-      return false;
-    }
-    const r = moreBtn.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0 || r.top < 0 || r.top >= 80 || r.left <= 0 || r.left > winW) {
-      if (!hasValidPos) root.style.display = 'none';
-      return false;
+    const r = moreBtn?.getBoundingClientRect?.();
+    const invalidAnchor =
+      !moreBtn ||
+      !r ||
+      r.width <= 0 ||
+      r.height <= 0 ||
+      r.top < 0 ||
+      r.top >= 80 ||
+      r.left <= 0 ||
+      r.left > winW;
+    if (invalidAnchor) {
+      const wasShown = root.style.display !== 'none';
+      root.style.display = 'none';
+      hasValidPos = false;
+      lastPosKey = '';
+      setPopOpen(false);
+      return wasShown;
     }
     const top = Math.max(5, Math.round(r.top + (r.height - 26) / 2));
-    const right = Math.max(12, Math.round(winW - r.left + 8));
-    const key = `${top}|${right}`;
+    const desiredRight = Math.max(12, Math.round(winW - r.left + 8));
+    const pillRect = root.getBoundingClientRect?.();
+    const estWidth = pillRect && pillRect.width > 60 ? Math.ceil(pillRect.width) : 230;
+    const maxRight = Math.max(8, winW - estWidth - 8);
+    const right = Math.min(desiredRight, maxRight);
+    const key = `${top}|${right}|${winW}`;
     let moved = false;
     if (key !== lastPosKey) {
       lastPosKey = key;
       root.style.top = `${top}px`;
       root.style.right = `${right}px`;
+      if (pop) {
+        const popW = Math.min(296, winW - 16);
+        const spaceToLeft = winW - right;
+        if (spaceToLeft < popW + 8) {
+          pop.style.right = `${Math.round(spaceToLeft - popW - 8)}px`;
+        } else {
+          pop.style.right = '0';
+        }
+      }
       moved = true;
     }
     hasValidPos = true;
@@ -311,7 +388,7 @@
   }
 
   function trackPositionFor(ms = 360) {
-    if (!alive) return;
+    if (!alive || !showCapsule) return;
     positionBar();
     stableFrames = 0;
     const deadline = performance.now() + ms;
@@ -319,7 +396,7 @@
     if (trackRaf) return;
     const step = (now) => {
       trackRaf = 0;
-      if (!alive) return;
+      if (!alive || !showCapsule) return;
       const moved = positionBar();
       stableFrames = moved ? 0 : stableFrames + 1;
       if (now < trackUntil && stableFrames < 3) {
@@ -329,17 +406,18 @@
     trackRaf = W.requestAnimationFrame(step);
   }
 
-  function syncLayoutObservers() {
-    if (!layoutRo || !alive) return;
-    const targets = new Set();
-    const cv = D.querySelector('[data-testid="conversation-view"]');
+  function syncLayoutObservers(cvHint, moreHint) {
+    if (!alive) return;
+    const cv = cvHint !== undefined ? cvHint : D.querySelector('[data-testid="conversation-view"]');
+    const moreBtn = moreHint !== undefined ? moreHint : D.querySelector('[data-testid="titlebar-more-actions"]');
     lastConvView = cv || null;
+    lastMoreBtn = moreBtn || null;
+    if (!layoutRo) return;
+    const targets = new Set();
     if (cv) {
       targets.add(cv);
       if (cv.parentElement) targets.add(cv.parentElement);
     }
-    const moreBtn = D.querySelector('[data-testid="titlebar-more-actions"]');
-    lastMoreBtn = moreBtn || null;
     if (moreBtn) {
       targets.add(moreBtn);
       if (moreBtn.parentElement) targets.add(moreBtn.parentElement);
@@ -368,6 +446,7 @@
     const isStar = mode === 'star';
     const isActive = mode === 'active';
     const isNormal = mode === 'normal';
+    const isArchived = mode === 'archived';
 
     if (starBtn) {
       starBtn.setAttribute('data-on', isStar ? '1' : '0');
@@ -383,8 +462,8 @@
     }
     if (doneBtn) {
       doneBtn.setAttribute('data-on', isNormal ? '1' : '0');
-      doneBtn.textContent = msg.btnDone || 'Done';
-      doneBtn.title = msg.tipDone || 'Done';
+      doneBtn.textContent = isArchived ? (msg.btnRestore || 'Restore') : (msg.btnDone || 'Done');
+      doneBtn.title = isArchived ? (msg.tipRestore || 'Restore') : (msg.tipDone || 'Done');
     }
     if (settingsBtn) {
       const tip = msg.tipSettings || 'Open AGY Tidy panel & settings';
@@ -398,7 +477,7 @@
   }
 
   async function refreshStatus(force = false) {
-    if (!alive) return;
+    if (!alive || !showCapsule) return;
     const cid = getActiveConvId();
     if (!cid) {
       curCid = '';
@@ -426,7 +505,7 @@
     lastFetchAt = now;
     lastTitle = titleNow;
     const res = await callConv('get-status', { cid });
-    if (!alive || cid !== curCid) return;
+    if (!alive || !showCapsule || cid !== curCid) return;
     if (res?.ok && res.status) {
       curStatus = res.status;
       renderState();
@@ -434,16 +513,22 @@
   }
 
   function scheduleSync(force = false) {
+    if (!showCapsule) return;
     if (syncTimer) clearTimeout(syncTimer);
     syncTimer = setTimeout(() => {
       syncTimer = 0;
-      if (alive) void refreshStatus(force);
+      if (alive && showCapsule) void refreshStatus(force);
     }, force ? 60 : 140);
   }
 
   async function applyMode(mode) {
     if (busy || !curCid) return;
     setPopOpen(false);
+    if (mode === 'normal' && curStatus && curStatus.mode === 'normal') {
+      clearArchArm();
+      showToast(msg.toastAlreadyNormal || 'Already open');
+      return;
+    }
     if (mode === 'archive') {
       if (curStatus?.perm) {
         showToast(msg.toastPermanentBlocked || 'Permanent pin locked', true);
@@ -455,6 +540,9 @@
           archBtn.setAttribute('data-armed', '1');
           archBtn.textContent = msg.btnConfirm || 'Sure?';
           archBtn.title = msg.tipArchiveArmed || 'Click again to archive';
+        }
+        if (curStatus?.isRunning) {
+          showToast(msg.toastRunningArchiveWarn || 'Chat is running! Click again to archive', true);
         }
         if (archTimer) clearTimeout(archTimer);
         archTimer = setTimeout(clearArchArm, 2600);
@@ -470,28 +558,33 @@
     try {
       const cid = curCid;
       const res = await callConv('set-mode', { cid, mode });
-      if (!alive || cid !== curCid) return;
+      if (!alive) return;
       if (res?.ok && res.status) {
-        curStatus = res.status;
-        lastFetchAt = Date.now();
-        renderState();
         if (autoSortPinned !== 'off') {
           reorderPinned({
             mutatedStatus: res.status,
             promoted: !res.toggledOff && (mode === 'star' || mode === 'active'),
           });
         }
+        if (cid !== curCid) return;
+        curStatus = res.status;
+        lastFetchAt = Date.now();
+        renderState();
+        if (res.historyPersistError) {
+          showToast(msg.toastHistorySaveWarn || 'Undo history failed to save', true);
+          return;
+        }
         const eid = res.entryId || '';
         if (mode === 'star') {
-          showToast(res.toggledOff ? msg.toastStarOff : msg.toastStarOn, false, res.toggledOff ? eid : '');
+          showToast(res.toggledOff ? msg.toastStarOff : msg.toastStarOn, false, eid);
         } else if (mode === 'active') {
-          showToast(res.toggledOff ? msg.toastActiveOff : msg.toastActiveOn, false, res.toggledOff ? eid : '');
+          showToast(res.toggledOff ? msg.toastActiveOff : msg.toastActiveOn, false, eid);
         } else if (mode === 'normal') {
-          showToast(msg.toastDone, false, eid);
+          showToast(res.wasArchived ? msg.toastUnarchived : msg.toastDone, false, eid);
         } else if (mode === 'archive') {
           showToast(msg.toastArchived, false, eid);
         }
-      } else {
+      } else if (cid === curCid) {
         showToast(res?.error === 'NO_LS_ENV' ? msg.toastNoLsEnv : (res?.error || msg.toastFailed), true);
       }
     } finally {
@@ -622,6 +715,20 @@
     return 'other';
   }
 
+  function parseModSec(val) {
+    if (!val) return 0;
+    if (typeof val === 'number') return Number.isFinite(val) ? (val > 1e12 ? Math.floor(val / 1000) : val) : 0;
+    if (typeof val === 'string') {
+      const ms = Date.parse(val);
+      return Number.isFinite(ms) ? Math.floor(ms / 1000) : 0;
+    }
+    if (typeof val === 'object' && val.seconds != null) {
+      const n = Number(val.seconds);
+      return Number.isFinite(n) ? n : 0;
+    }
+    return 0;
+  }
+
   function computeNextPinnedOrder(prevOrder, pinnedItems, sortMode, promotedCid = '') {
     const prevIndex = new Map();
     if (Array.isArray(prevOrder)) {
@@ -721,12 +828,12 @@
       const a = s?.annotations || {};
       if (!a.pinned || a.archived) continue;
       const title = String(a.title || s?.summary || '').trim();
-      const modSec = Number(s?.lastModifiedTime?.seconds || 0);
+      const modSec = parseModSec(s?.lastModifiedTime || s?.updateTime);
       pinnedMap.set(cid, {
         cid,
         title,
         domIdx: domIndex.has(cid) ? domIndex.get(cid) : -1,
-        modSec: Number.isFinite(modSec) ? modSec : 0,
+        modSec,
       });
     }
 
@@ -745,7 +852,18 @@
       }
     }
 
-    if (!pinnedMap.size) return false;
+    if (!pinnedMap.size) {
+      if (mut && !mut.pinned) {
+        try {
+          setPinnedOrder((prevOrder) => (Array.isArray(prevOrder) && prevOrder.length ? [] : prevOrder));
+          return true;
+        } catch {
+          return false;
+        }
+      }
+      return false;
+    }
+
     const pinnedItems = [...pinnedMap.values()];
     const promotedCid = opts?.promoted && mut?.cid && pinnedMap.has(mut.cid) ? mut.cid : '';
 
@@ -765,6 +883,29 @@
     } catch {
       return false;
     }
+  }
+
+  function dispatchPanelView(store, panelScope, tabId, view) {
+    store.dispatch({
+      type: 'sidePanelV2/setContent',
+      payload: {
+        panelScope,
+        tabId,
+        content: {
+          type: 'sidecarView',
+          sidecarView: {
+            sidecarId: view.sidecarId,
+            path: view.path,
+            url: view.url,
+            title: view.title,
+          },
+        },
+      },
+    });
+    store.dispatch({
+      type: 'sidePanel/setSidePanelOpen',
+      payload: { panelScope, isOpen: true },
+    });
   }
 
   function openSettingsPanel() {
@@ -790,34 +931,66 @@
         });
         return true;
       }
-      store.dispatch({
-        type: 'sidePanelV2/setContent',
-        payload: {
-          panelScope,
-          tabId,
-          content: {
-            type: 'sidecarView',
-            sidecarView: {
-              sidecarId: view.sidecarId,
-              path: view.path,
-              url: view.url,
-              title: view.title,
-            },
-          },
-        },
-      });
-      store.dispatch({
-        type: 'sidePanel/setSidePanelOpen',
-        payload: { panelScope, isOpen: true },
-      });
-      if (!view.url && typeof ext?.ensureSidecarStarted === 'function') {
-        try { Promise.resolve(ext.ensureSidecarStarted(view.sidecarId, cid)).catch(() => {}); } catch {}
+      if (!view.url) {
+        if (typeof ext?.ensureSidecarStarted === 'function') {
+          Promise.resolve(ext.ensureSidecarStarted(view.sidecarId, cid))
+            .then(() => {
+              if (!alive) return;
+              const hydrated = resolvePanelSidecarView(store, ext);
+              if (hydrated.url) {
+                dispatchPanelView(store, panelScope, `sidecar__${hydrated.sidecarId}__${hydrated.path}`, hydrated);
+              } else {
+                showToast(msg.toastPanelUnavailable || 'Open AGY Tidy from the right side panel', true);
+              }
+            })
+            .catch(() => {
+              showToast(msg.toastPanelUnavailable || 'Open AGY Tidy from the right side panel', true);
+            });
+          return true;
+        }
+        showToast(msg.toastPanelUnavailable || 'Open AGY Tidy from the right side panel', true);
+        return false;
       }
+      dispatchPanelView(store, panelScope, tabId, view);
       return true;
     } catch {
       showToast(msg.toastPanelUnavailable || 'Open AGY Tidy from the right side panel', true);
       return false;
     }
+  }
+
+  async function focusConversation(cid) {
+    const cleanCid = String(cid || '').trim();
+    if (!GUID_RE.test(cleanCid)) return { ok: false, reason: 'invalid_cid' };
+    if (getActiveConvId() === cleanCid) return { ok: true, via: 'already-active' };
+    try {
+      const rows = D.querySelectorAll?.('[data-testid="conversation-row-sidebar"]') || [];
+      for (const r of rows) {
+        if (r.getAttribute?.('data-cascade-id') === cleanCid && typeof r.click === 'function') {
+          r.click();
+          return { ok: true, via: 'sidebar-click' };
+        }
+      }
+    } catch {}
+    try {
+      const prevHref = W.location?.pathname ? `${W.location.pathname}${W.location.search || ''}${W.location.hash || ''}` : '';
+      if (typeof W.history?.pushState === 'function' && typeof W.dispatchEvent === 'function') {
+        W.history.pushState(null, '', `/c/${cleanCid}`);
+        if (typeof W.PopStateEvent === 'function') {
+          W.dispatchEvent(new W.PopStateEvent('popstate'));
+        } else if (typeof W.Event === 'function') {
+          W.dispatchEvent(new W.Event('popstate'));
+        }
+        await new Promise((r) => setTimeout(r, 80));
+        if (getActiveConvId() === cleanCid) {
+          return { ok: true, via: 'pushstate' };
+        }
+        if (prevHref && typeof W.history?.replaceState === 'function') {
+          W.history.replaceState(null, '', prevHref);
+        }
+      }
+    } catch {}
+    return { ok: false, reason: 'not_found' };
   }
 
   function mount() {
@@ -899,17 +1072,34 @@
     scheduleSync(true);
   }
 
-  const onResize = () => { if (alive) trackPositionFor(320); };
-  const onFocus = () => { if (alive) { syncLayoutObservers(); trackPositionFor(240); scheduleSync(true); } };
+  const onResize = () => { if (alive && showCapsule) trackPositionFor(320); };
+  const onFocus = () => { if (alive && showCapsule) { syncLayoutObservers(); trackPositionFor(240); scheduleSync(true); } };
   const onClick = (e) => {
+    if (!alive || !showCapsule) return;
     if (root && root.contains(e.target)) return;
     if (e.target?.closest?.('[data-testid="conversation-row-sidebar"],[data-testid="new-conversation-button"],.agy-sidebar-row,aside')) {
-      setTimeout(() => { if (alive) { syncLayoutObservers(); trackPositionFor(360); scheduleSync(true); } }, 80);
+      if (clickTimer) clearTimeout(clickTimer);
+      clickTimer = setTimeout(() => {
+        clickTimer = 0;
+        if (alive && showCapsule) { syncLayoutObservers(); trackPositionFor(360); scheduleSync(true); }
+      }, 80);
     } else if (e.target?.closest?.('header, [data-testid="title-menu-bar"], [data-testid="titlebar-more-actions"], [aria-label*="sidebar" i], [title*="sidebar" i]')) {
       trackPositionFor(360);
     }
   };
-  const onScheme = () => { if (alive) syncTheme(); };
+  const onScheme = () => { if (alive && showCapsule) syncTheme(); };
+
+  function runMutationCheck() {
+    if (!alive || !showCapsule) return;
+    const curCv = D.querySelector('[data-testid="conversation-view"]');
+    const curMore = D.querySelector('[data-testid="titlebar-more-actions"]');
+    const cidChanged = getActiveConvId(curCv) !== curCid;
+    const anchorChanged = curMore !== lastMoreBtn || curCv !== lastConvView;
+    if (!cidChanged && !anchorChanged) return;
+    syncLayoutObservers(curCv, curMore);
+    if (cidChanged) scheduleSync(true);
+    trackPositionFor(300);
+  }
 
   function bindEvents() {
     if (eventsBound) return;
@@ -928,20 +1118,16 @@
       colorMql?.addEventListener?.('change', onScheme);
     } catch {}
     themeObs = new MutationObserver(() => { if (alive && showCapsule) syncTheme(); });
-    if (D.documentElement) themeObs.observe(D.documentElement, { attributes: true, attributeFilter: ['class', 'style', 'data-ag-cs-theme'] });
+    if (D.documentElement) themeObs.observe(D.documentElement, { attributes: true, attributeFilter: ['class', 'style', 'data-ag-cs-theme', 'data-theme'] });
     if (D.body) themeObs.observe(D.body, { attributes: true, attributeFilter: ['class'] });
     const watchRoot = D.getElementById('root') || D.body;
     if (watchRoot) {
       obs = new MutationObserver(() => {
-        if (!alive || !showCapsule) return;
-        const cidChanged = getActiveConvId() !== curCid;
-        const curMore = D.querySelector('[data-testid="titlebar-more-actions"]');
-        const curCv = D.querySelector('[data-testid="conversation-view"]');
-        const anchorChanged = curMore !== lastMoreBtn || curCv !== lastConvView;
-        if (!cidChanged && !anchorChanged) return;
-        syncLayoutObservers();
-        if (cidChanged) scheduleSync(true);
-        trackPositionFor(300);
+        if (!alive || !showCapsule || moTimer) return;
+        moTimer = setTimeout(() => {
+          moTimer = 0;
+          runMutationCheck();
+        }, 60);
       });
       obs.observe(watchRoot, { childList: true, subtree: true });
     }
@@ -965,6 +1151,8 @@
   function unmountCapsule() {
     setPopOpen(false);
     if (syncTimer) { clearTimeout(syncTimer); syncTimer = 0; }
+    if (moTimer) { clearTimeout(moTimer); moTimer = 0; }
+    if (clickTimer) { clearTimeout(clickTimer); clickTimer = 0; }
     if (archTimer) { clearTimeout(archTimer); archTimer = 0; }
     if (toastTimer) { clearTimeout(toastTimer); toastTimer = 0; }
     if (trackRaf) { W.cancelAnimationFrame(trackRaf); trackRaf = 0; }
@@ -981,7 +1169,7 @@
   }
 
   function applyState(payload) {
-    if (!alive || !payload) return;
+    if (!alive || !payload) return { sorted: false };
     const nextShowCapsule =
       payload.showCapsule !== undefined ? Boolean(payload.showCapsule) : payload.enabled !== false;
     const nextAutoSort =
@@ -992,7 +1180,7 @@
     autoSortPinned = nextAutoSort;
     if (!showCapsule && autoSortPinned === 'off') {
       destroy();
-      return;
+      return { sorted: false };
     }
     if (payload.locale) locale = payload.locale;
     if (payload.messages) msg = payload.messages;
@@ -1007,18 +1195,20 @@
     } else {
       unmountCapsule();
     }
+    let sorted = false;
     if (payload.triggerSort && autoSortPinned !== 'off') {
-      reorderPinned();
+      sorted = reorderPinned();
     }
+    return { sorted };
   }
 
   function init(payload) {
+    bindConvResolve();
     if (alive) {
-      applyState(payload);
-      return;
+      return applyState(payload);
     }
     alive = true;
-    applyState(payload);
+    return applyState(payload);
   }
 
   function destroy() {
@@ -1040,6 +1230,7 @@
     init,
     applyState,
     reorderPinned,
+    focusConversation,
     refresh: (opts = {}) => {
       if (showCapsule) scheduleSync(true);
       if (opts?.triggerSort && autoSortPinned !== 'off') {

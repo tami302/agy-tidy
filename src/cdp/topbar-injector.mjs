@@ -2,6 +2,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { GUID_RE } from '../core/conv-bridge.mjs';
 import { getMessages } from '../core/i18n.mjs';
 import {
   CdpSession,
@@ -18,7 +19,7 @@ const UNSAFE_FONT_RE = /[;{}<>\\/\n\r\0]|url\s*\(|var\s*\(|expression\s*\(|javas
 function sanitizeFontStack(val) {
   if (typeof val !== 'string') return '';
   const cleaned = val.replace(/[\r\n\t]+/g, ' ').trim();
-  if (!cleaned || cleaned.length > 260 || UNSAFE_FONT_RE.test(cleaned)) return '';
+  if (!cleaned || cleaned.length > 512 || UNSAFE_FONT_RE.test(cleaned)) return '';
   return cleaned;
 }
 
@@ -45,9 +46,10 @@ export function createTopbarInjector({
   const assets = loadTopbarAssets(uiDir);
   const sessions = new Map();
   let running = false;
-  let scanBusy = false;
+  let scanPromise = null;
   let pollTimer = null;
   let lastPort = null;
+  let portReachable = false;
   let lastError = '';
   let hostFonts = { sans: '', mono: '' };
 
@@ -73,14 +75,23 @@ export function createTopbarInjector({
     };
   }
 
+  function countHealthySessions() {
+    let n = 0;
+    for (const entry of sessions.values()) {
+      if (entry.session && !entry.session.closed && !entry.injectFailed) n++;
+    }
+    return n;
+  }
+
   function getHealth() {
     const prefs = getPrefs();
     const enabled = prefs.topbarCapsule !== false;
-    const attachedPages = sessions.size;
+    const attachedPages = countHealthySessions();
     let state = 'no-debug-port';
     if (!enabled) state = 'disabled';
     else if (attachedPages > 0) state = 'connected';
     else if (lastError) state = 'error';
+    else if (portReachable && lastPort) state = 'waiting-page';
     return {
       state,
       enabled,
@@ -126,7 +137,7 @@ export function createTopbarInjector({
   }
 
   async function injectPage(entry) {
-    if (!running || !entry.session || entry.session.closed || entry.injectBusy) return;
+    if (!running || !entry.session || entry.session.closed || entry.injectBusy) return false;
     entry.injectBusy = true;
     try {
       await ensureBinding(entry);
@@ -134,10 +145,11 @@ export function createTopbarInjector({
       const payload = buildClientPayload();
       if (!payload.enabled) {
         await entry.session.fireAndForget('window.__agyTidyTopbar?.destroy?.()');
-        return;
+        entry.injectFailed = false;
+        return true;
       }
       const initArg = serializeForEval(payload);
-      await entry.session.evaluate(
+      const res = await entry.session.evaluate(
         `(() => {
           try {
             if (window.__agyTidyTopbar && window.__agyTidyTopbarVer !== ${JSON.stringify(assets.version)}) {
@@ -147,16 +159,32 @@ export function createTopbarInjector({
             ${assets.js}
             window.__agyTidyTopbarVer = ${JSON.stringify(assets.version)};
             window.__agyTidyTopbar?.init?.(${initArg});
-            return true;
+            return { ok: true };
           } catch (e) {
-            window.__agyTidyTopbarError = String(e && e.stack || e);
-            return false;
+            const errText = String(e && e.stack || e);
+            window.__agyTidyTopbarError = errText;
+            return { ok: false, error: errText };
           }
         })()`,
         { timeoutMs: 4000 }
       );
+      const failed = res === false || (res && typeof res === 'object' && res.ok === false);
+      if (failed) {
+        const errMsg = (res && typeof res === 'object' && res.error) || 'Topbar script init failed';
+        entry.injectFailed = true;
+        lastError = errMsg;
+        log(`[topbar] inject script error on ${entry.id}: ${errMsg}`);
+        return false;
+      }
+      entry.injectFailed = false;
+      lastError = '';
+      return true;
     } catch (err) {
-      log(`[topbar] inject failed on ${entry.id}: ${err?.message || err}`);
+      const em = String(err?.message || err);
+      entry.injectFailed = true;
+      lastError = em;
+      log(`[topbar] inject failed on ${entry.id}: ${em}`);
+      return false;
     } finally {
       entry.injectBusy = false;
     }
@@ -172,6 +200,15 @@ export function createTopbarInjector({
     entry.reinjectTimer.unref?.();
   }
 
+  async function notifyOtherSessions(excludeEntry, opts = {}) {
+    if (!running || sessions.size === 0) return;
+    const serialized = serializeForEval(opts && typeof opts === 'object' ? opts : {});
+    for (const entry of sessions.values()) {
+      if (entry === excludeEntry || !entry.session || entry.session.closed || entry.injectFailed) continue;
+      void entry.session.fireAndForget(`window.__agyTidyTopbar?.refresh?.(${serialized})`);
+    }
+  }
+
   async function handleBindingCalled(entry, params) {
     if (params?.name !== BIND_CONV) return;
     const raw = params?.payload;
@@ -185,14 +222,31 @@ export function createTopbarInjector({
     }
     const id = Number(parsed?.id);
     if (!Number.isSafeInteger(id)) return;
-    const res = await convBridge.handleRpc(parsed?.action, parsed?.payload || {});
-    if (res?.ok && (parsed?.action === 'set-mode' || parsed?.action === 'undo')) {
-      try { onMutated?.(); } catch {}
+    const action = parsed?.action;
+    const res = await convBridge.handleRpc(action, parsed?.payload || {});
+    if (
+      res?.ok &&
+      (action === 'set-mode' || action === 'undo' || action === 'rename' || action === 'batch-set-mode')
+    ) {
+      try {
+        onMutated?.({ action, res });
+      } catch {}
+      // Sync sibling Antigravity windows immediately.
+      void notifyOtherSessions(entry, {
+        triggerSort: true,
+        mutatedStatus: res.status || null,
+        promoted:
+          action === 'set-mode' &&
+          !res.toggledOff &&
+          (parsed?.payload?.mode === 'star' || parsed?.payload?.mode === 'active'),
+      });
     }
-    await entry.session.fireAndForget(
-      `window.__agyTidyConvResolve?.(${id}, ${serializeForEval(res)})`,
-      ctxId
-    );
+    if (entry.session && !entry.session.closed) {
+      await entry.session.fireAndForget(
+        `window.__agyTidyConvResolve?.(${id}, ${serializeForEval(res)})`,
+        ctxId
+      );
+    }
   }
 
   async function detachAllSessions({ destroyPage = true } = {}) {
@@ -231,6 +285,7 @@ export function createTopbarInjector({
       id: target.id,
       session,
       injectBusy: false,
+      injectFailed: false,
       reinjectTimer: null,
       closed: false,
     };
@@ -262,91 +317,132 @@ export function createTopbarInjector({
   }
 
   async function broadcastState({ triggerSort = false } = {}) {
-    if (!running) return;
+    if (!running) return { sorted: false };
     const payload = buildClientPayload();
     if (!payload.enabled) {
       lastError = '';
       await detachAllSessions({ destroyPage: true });
-      return;
+      return { sorted: false };
     }
     if (sessions.size === 0) {
       await scan();
-      if (triggerSort && payload.autoSortPinned !== 'off' && sessions.size > 0) {
-        await notifyExternalChange({ triggerSort: true });
+      if (triggerSort && payload.autoSortPinned !== 'off' && countHealthySessions() > 0) {
+        let sorted = false;
+        for (const entry of sessions.values()) {
+          if (!entry.session || entry.session.closed || entry.injectFailed) continue;
+          const ok = await entry.session
+            .evaluate('Boolean(window.__agyTidyTopbar?.reorderPinned?.())', { timeoutMs: 2500 })
+            .catch(() => false);
+          if (ok) sorted = true;
+        }
+        return { sorted };
       }
-      return;
+      return { sorted: false };
     }
     const nextPayload = triggerSort ? { ...payload, triggerSort: true } : payload;
     const expr = `window.__agyTidyTopbar?.applyState?.(${serializeForEval(nextPayload)})`;
+    let anySorted = false;
     for (const entry of sessions.values()) {
       if (!entry.session || entry.session.closed) continue;
       const alive = await entry.session
         .evaluate('Boolean(window.__agyTidyTopbar && window.__agyTidyTopbar.alive)', { timeoutMs: 2000 })
         .catch(() => false);
-      if (alive) void entry.session.fireAndForget(expr);
-      else {
-        await injectPage(entry);
-        if (triggerSort && payload.autoSortPinned !== 'off') {
-          void entry.session.fireAndForget('window.__agyTidyTopbar?.reorderPinned?.()');
+      if (alive) {
+        if (triggerSort) {
+          const res = await entry.session.evaluate(expr, { timeoutMs: 2500 }).catch(() => null);
+          if (res === true || res?.sorted === true) anySorted = true;
+        } else {
+          void entry.session.fireAndForget(expr);
+        }
+      } else {
+        const injected = await injectPage(entry);
+        if (injected && triggerSort && payload.autoSortPinned !== 'off') {
+          const ok = await entry.session
+            .evaluate('Boolean(window.__agyTidyTopbar?.reorderPinned?.())', { timeoutMs: 2500 })
+            .catch(() => false);
+          if (ok) anySorted = true;
         }
       }
     }
+    return { sorted: anySorted };
   }
 
   async function notifyExternalChange(opts = {}) {
-    if (!running || sessions.size === 0) return;
-    const serialized = serializeForEval(opts && typeof opts === 'object' ? opts : {});
-    for (const entry of sessions.values()) {
-      if (!entry.session || entry.session.closed) continue;
-      void entry.session.fireAndForget(`window.__agyTidyTopbar?.refresh?.(${serialized})`);
-    }
+    return notifyOtherSessions(null, opts);
   }
 
-  async function scan() {
-    if (!running || scanBusy) return;
+  async function focusConversation(cid) {
+    const cleanCid = String(cid || '').trim();
+    if (!GUID_RE.test(cleanCid)) return { ok: false, reason: 'invalid_cid' };
+    if (!running || countHealthySessions() === 0) return { ok: false, reason: 'no_cdp' };
+    for (const entry of sessions.values()) {
+      if (!entry.session || entry.session.closed || entry.injectFailed) continue;
+      try {
+        const res = await entry.session.evaluate(
+          `window.__agyTidyTopbar?.focusConversation?.(${serializeForEval(cleanCid)})`,
+          { awaitPromise: true, timeoutMs: 2500 }
+        );
+        if (res && res.ok) return { ok: true, via: res.via || 'cdp' };
+      } catch {}
+    }
+    return { ok: false, reason: 'not_found' };
+  }
+
+  async function doScan() {
+    if (!running) return;
     const prefs = getPrefs();
     if (!needsCdp(prefs)) {
       lastError = '';
+      portReachable = false;
       return;
     }
-    scanBusy = true;
-    try {
-      const port = discoverPortFn({ overridePort, customPortFile: portFile });
-      lastPort = port;
-      if (!port) {
-        lastError = '';
-        return;
-      }
-      let pages;
-      try {
-        pages = await listPagesFn(port);
-        lastError = '';
-      } catch (err) {
-        if (!overridePort && isConnectionRefusedError(err)) {
-          // Stale DevToolsActivePort file left over from a previous run.
-          lastPort = null;
-          lastError = '';
-          return;
-        }
-        lastError = String(err?.message || err);
-        return;
-      }
-      for (const page of pages) {
-        if (!sessions.has(page.id)) {
-          await attachPage(page);
-        } else {
-          const entry = sessions.get(page.id);
-          if (entry && !entry.injectBusy && !entry.session.closed) {
-            const alive = await entry.session
-              .evaluate('Boolean(window.__agyTidyTopbar && window.__agyTidyTopbar.alive)', { timeoutMs: 2000 })
-              .catch(() => false);
-            if (!alive) await injectPage(entry);
-          }
-        }
-      }
-    } finally {
-      scanBusy = false;
+    const port = discoverPortFn({ overridePort, customPortFile: portFile });
+    lastPort = port;
+    if (!port) {
+      lastError = '';
+      portReachable = false;
+      return;
     }
+    let pages;
+    try {
+      pages = await listPagesFn(port);
+      portReachable = true;
+      lastError = '';
+    } catch (err) {
+      portReachable = false;
+      if (!overridePort && isConnectionRefusedError(err)) {
+        // Stale DevToolsActivePort file left over from a previous run.
+        lastPort = null;
+        lastError = '';
+        return;
+      }
+      lastError = String(err?.message || err);
+      return;
+    }
+    for (const page of pages) {
+      if (!sessions.has(page.id)) {
+        await attachPage(page);
+      } else {
+        const entry = sessions.get(page.id);
+        if (entry && !entry.injectBusy && !entry.session.closed) {
+          const alive = await entry.session
+            .evaluate('Boolean(window.__agyTidyTopbar && window.__agyTidyTopbar.alive)', { timeoutMs: 2000 })
+            .catch(() => false);
+          if (!alive || entry.injectFailed) await injectPage(entry);
+        }
+      }
+    }
+  }
+
+  function scan() {
+    if (!running) return Promise.resolve();
+    if (scanPromise) return scanPromise;
+    scanPromise = Promise.resolve()
+      .then(doScan)
+      .finally(() => {
+        scanPromise = null;
+      });
+    return scanPromise;
   }
 
   async function start() {
@@ -355,7 +451,7 @@ export function createTopbarInjector({
     await scan();
     const tick = () => {
       if (!running) return;
-      const delay = sessions.size > 0 ? Math.max(pollMs * 12, 45000) : pollMs;
+      const delay = countHealthySessions() > 0 ? Math.max(pollMs * 12, 45000) : pollMs;
       pollTimer = setTimeout(() => {
         pollTimer = null;
         void scan().catch(() => {}).finally(tick);
@@ -368,6 +464,7 @@ export function createTopbarInjector({
   async function stop() {
     if (!running) return;
     running = false;
+    portReachable = false;
     if (pollTimer) {
       clearTimeout(pollTimer);
       pollTimer = null;
@@ -381,6 +478,7 @@ export function createTopbarInjector({
     scan,
     broadcastState,
     notifyExternalChange,
+    focusConversation,
     getHealth,
     getHostFonts: () => ({ ...hostFonts }),
   };

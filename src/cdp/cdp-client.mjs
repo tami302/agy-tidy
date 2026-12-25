@@ -4,6 +4,14 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const DEBUG_FLAGS_TEXT = '--remote-debugging-port=0 --remote-debugging-address=127.0.0.1';
+const CONV_PATH_RE = /^\/c\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:\/|$)/i;
+
+function parseStrictPort(val) {
+  const s = String(val ?? '').trim();
+  if (!/^\d{1,5}$/.test(s)) return null;
+  const p = Number(s);
+  return Number.isInteger(p) && p > 0 && p <= 65535 ? p : null;
+}
 
 export function resolvePortFileCandidates(platform = process.platform, env = process.env, home = os.homedir()) {
   if (platform === 'win32') {
@@ -19,20 +27,20 @@ export function resolvePortFileCandidates(platform = process.platform, env = pro
 
 export function discoverActivePort({ overridePort = null, customPortFile = null, env = process.env } = {}) {
   if (overridePort != null && overridePort !== '') {
-    const p = Number(overridePort);
-    if (Number.isInteger(p) && p > 0 && p <= 65535) return p;
+    // Explicit override must be valid; never silently fall through to another port.
+    return parseStrictPort(overridePort);
   }
   const envPort = env?.AGY_CDP_PORT || env?.AG_CDP_PORT;
-  if (envPort) {
-    const p = parseInt(String(envPort), 10);
-    if (Number.isInteger(p) && p > 0 && p <= 65535) return p;
+  if (envPort != null && String(envPort).trim() !== '') {
+    const p = parseStrictPort(envPort);
+    if (p) return p;
   }
   const files = customPortFile ? [customPortFile] : resolvePortFileCandidates(process.platform, env);
   for (const file of files) {
     try {
       const text = fs.readFileSync(file, 'utf8');
-      const port = parseInt(text.split(/\r?\n/)[0].trim(), 10);
-      if (Number.isInteger(port) && port > 0 && port <= 65535) return port;
+      const port = parseStrictPort(text.split(/\r?\n/)[0]);
+      if (port) return port;
     } catch {}
   }
   return null;
@@ -42,6 +50,7 @@ export function isLoopbackWsUrl(wsUrl) {
   try {
     const u = new URL(String(wsUrl || ''));
     if (u.protocol !== 'ws:' && u.protocol !== 'wss:') return false;
+    if (u.username || u.password) return false;
     const host = u.hostname.toLowerCase();
     return host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1';
   } catch {
@@ -80,11 +89,22 @@ export function isEligibleTarget(target) {
 
   const m = /^(https?):\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(\/[^?#]*)?(?:[?#]|$)/i.exec(url);
   if (!m) return false;
+  const scheme = m[1].toLowerCase();
   const pathname = (m[3] || '/').toLowerCase();
   if (/^\/(?:viewer|sandbox|stream|api)(?:\/|$)/.test(pathname)) return false;
-  if (/\bantigravity\b/i.test(title)) return true;
-  if (m[1].toLowerCase() === 'https' && (!title || /^127\.0\.0\.1(?::\d+)?/.test(title))) return true;
-  return false;
+
+  const isConvPath = CONV_PATH_RE.test(pathname);
+  const isRootPath = pathname === '/';
+  const isLoopbackTitle = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(title);
+
+  if (scheme === 'https') {
+    if (isConvPath) return true;
+    if (/\bantigravity\b/i.test(title)) return true;
+    if (!title || isLoopbackTitle) return true;
+    return false;
+  }
+  // Plain http:// loopback: only accept Antigravity root or /c/<guid> paths to avoid unrelated local dev servers.
+  return (isRootPath || isConvPath) && /\bantigravity\b/i.test(title);
 }
 
 export async function listEligiblePages(port, fetchFn = globalThis.fetch) {
@@ -123,7 +143,7 @@ export class CdpSession {
       else p.resolve(msg.result);
     });
 
-    const handleClose = (reason) => {
+    this._handleClose = (reason) => {
       if (this.closed) return;
       this.closed = true;
       for (const p of this.pending.values()) {
@@ -131,11 +151,12 @@ export class CdpSession {
         p.reject(new Error(reason));
       }
       this.pending.clear();
+      this.listeners.clear();
       try { this.onClose?.(); } catch {}
     };
 
-    ws.addEventListener('close', () => handleClose('CDP closed'));
-    ws.addEventListener('error', () => handleClose('CDP error'));
+    ws.addEventListener('close', () => this._handleClose('CDP closed'));
+    ws.addEventListener('error', () => this._handleClose('CDP error'));
   }
 
   static connect(wsUrl, timeoutMs = 3000) {
@@ -147,27 +168,21 @@ export class CdpSession {
     }
     return new Promise((resolve, reject) => {
       const ws = new globalThis.WebSocket(wsUrl);
+      let settled = false;
+      const done = (fn, val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        fn(val);
+      };
       const timer = setTimeout(() => {
         try { ws.close(); } catch {}
-        reject(new Error('CDP connect timeout'));
+        done(reject, new Error('CDP connect timeout'));
       }, timeoutMs);
       timer.unref?.();
-      ws.addEventListener(
-        'open',
-        () => {
-          clearTimeout(timer);
-          resolve(new CdpSession(ws));
-        },
-        { once: true }
-      );
-      ws.addEventListener(
-        'error',
-        () => {
-          clearTimeout(timer);
-          reject(new Error('CDP connect failed'));
-        },
-        { once: true }
-      );
+      ws.addEventListener('open', () => done(resolve, new CdpSession(ws)), { once: true });
+      ws.addEventListener('error', () => done(reject, new Error('CDP connect failed')), { once: true });
+      ws.addEventListener('close', () => done(reject, new Error('CDP connect closed')), { once: true });
     });
   }
 
@@ -192,6 +207,7 @@ export class CdpSession {
   }
 
   on(method, cb) {
+    if (this.closed) return;
     if (!this.listeners.has(method)) this.listeners.set(method, []);
     this.listeners.get(method).push(cb);
   }
@@ -222,6 +238,7 @@ export class CdpSession {
   close() {
     if (!this.closed) {
       try { this.ws.close(); } catch {}
+      this._handleClose('CDP closed');
     }
   }
 }
